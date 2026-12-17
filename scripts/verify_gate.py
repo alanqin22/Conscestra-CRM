@@ -118,6 +118,9 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_approval_executes_verified_row.py",  # an approval executes the row it verified
     "test_release_guard_transport_flags.py",  # dev transport flags block a deployed start
     "test_unmetered_model_is_refused.py",  # an unmeterable model is refused
+    "test_new01_whatsapp_refused.py",  # WhatsApp inbound refused in code (NEW-01)
+    "test_new02_no_staff_by_number.py",  # no staff access by telephone number (NEW-02)
+    "test_release_guard_containment.py",  # containment is a startup invariant; webhooks name verifiers
 ])
 
 

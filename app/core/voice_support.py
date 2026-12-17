@@ -8,10 +8,10 @@ deterministic tier ladder — never by the LLM:
     LEVEL 0 (anyone)     KB-grounded answers. The LLM has no tools and no CRM
                          access; prompt injection can at worst produce an
                          off-script sentence.
-    OPERATOR (staff)     E.164 allowlist → live CRM through the in-process
-                         orchestrator, on a READ-ONLY channel (every SP runs
-                         in a PostgreSQL read-only transaction — the same
-                         guarantee as the SMS operator tier).
+    (There is no staff tier. A former OPERATOR tier gave live CRM access to a
+    caller-ID allowlist; caller ID is spoofable, so it was removed, finding
+    NEW-02. VOICE_OPERATOR_NUMBERS is retired and refused at deployed start if
+    it holds a value.)
     CUSTOMER (verified)  caller ID is spoofable, so identity is proven by
                          POSSESSION: a one-time code is texted to the phone
                          number ON FILE and entered by keypad (DTMF — the
@@ -50,9 +50,6 @@ and hangs up.
 
 CONFIG (env)
   VOICE_SUPPORT_ENABLED    0     the support line on/off
-  VOICE_OPERATOR_NUMBERS   ''    staff E.164 allowlist for the operator tier
-                                 (falls back to SMS_OPERATOR_NUMBERS; blank =
-                                 nobody — fail-closed)
   VOICE_OTP_TTL            300   seconds a texted code stays valid
   VOICE_OTP_ATTEMPTS       3     wrong codes before lockout
   VOICE_SUPPORT_MAX_TURNS  30    hard stop per call
@@ -101,32 +98,6 @@ _SESSION_TTL = 1800          # seconds
 _MAX_MSG = 500               # chars of speech considered per turn
 
 _CALLS: Dict[str, Dict[str, Any]] = {}
-
-
-def _operator_numbers() -> set:
-    """Staff numbers allowed on the live-CRM operator tier. Read per call so
-    an env fix applies without a restart; blank can never widen to everyone.
-
-    BLANK means "not configured for voice — reuse the SMS list", which is the
-    convenient default but leaves no way to say "nobody is a voice operator"
-    while keeping SMS operators. That gap forced a nonsense workaround: naming
-    a fake phone number nobody calls from, purely to stop a real one matching.
-    'none' says it directly."""
-    from app.core.telephony import normalize_phone
-    raw = os.getenv("VOICE_OPERATOR_NUMBERS", "").strip()
-    if raw.lower() in ("none", "off", "-"):
-        return set()                      # explicitly: no operator tier by phone
-    raw = raw or os.getenv("SMS_OPERATOR_NUMBERS", "")
-    out = set()
-    for part in raw.split(","):
-        n = normalize_phone(part.strip())
-        if n:
-            out.add(n)
-    return out
-
-
-def _is_operator(sender_e164: Optional[str]) -> bool:
-    return bool(sender_e164) and sender_e164 in _operator_numbers()
 
 
 # ============================================================================
@@ -1306,102 +1277,6 @@ def _kb_answer(sess: Dict[str, Any], heard: str,
 
 
 # ============================================================================
-# OPERATOR TIER — live CRM, read-only channel (voice port of the SMS tier)
-# ============================================================================
-
-async def _operator_answer(sess: Dict[str, Any], heard: str) -> str:
-    from app.agents.orchestrator.router import _call_agent
-    from app.core.intent_router import aroute
-    from app.core.write_guard import WritePermissionError, set_readonly_channel
-
-    set_readonly_channel("voice")
-    # Same mishearing, different tier. Staff say the product name more often
-    # than customers do, and this tier routes to a module agent rather than
-    # the KB — a request for "Concentra's overdue invoices" is one unfamiliar
-    # token away from being routed on a word that means nothing here.
-    heard = normalise_brand(heard)
-    # Bare follow-ups ("yes", "the second one") stay with the agent this call
-    # was last talking to — same stickiness as the SMS operator tier.
-    from app.core.telephony import _SMS_FOLLOWUP_RE
-    if _SMS_FOLLOWUP_RE.match(heard or "") and sess.get("last_agent"):
-        path = sess["last_agent"]
-    else:
-        decision = await aroute(heard)
-        # ── Knowledge questions do not belong to any record agent ───────────
-        # This tier routed EVERY question into the CRM, so "what is our return
-        # and refund policy" was handed to the activities agent and came back
-        # as accounts-receivable exposure — confidently, and after 26 seconds
-        # of stored-procedure work. Staff ask published-policy questions at
-        # least as often as customers do, and the KB is where those answers
-        # live.
-        #
-        # The router already tells us when it is guessing: `via == "keyword"`
-        # means the LLM would not name an agent above INTENT_LLM_MIN and we
-        # fell back to word matching. Use its own hedge as the trigger rather
-        # than inventing a second classifier, and only spend the retrieval
-        # when it fires — a confident CRM route is untouched and unslowed.
-        if decision.via == "keyword":
-            from app.core import knowledge
-            hits = await asyncio.to_thread(knowledge.retrieve, "", heard, None)
-            if hits:
-                logger.info(f"[voice] operator asked a knowledge question "
-                            f"(router hedged) — answering from the KB: "
-                            f"{heard[:60]!r}")
-                return await asyncio.to_thread(_kb_answer, sess, heard, None)
-        path = decision.endpoint
-        sess["last_agent"] = path
-    logger.info(f"[voice] operator call from {sess['from']} → {path}")
-    try:
-        data = await _call_agent(path, heard, f"voice-{sess['from']}")
-    except WritePermissionError:
-        return ("I can look things up by phone, but I can't create, edit or "
-                "delete records here — use the web app for changes.")
-
-    mode = str(data.get("mode") or (data.get("rawParams") or {}).get("mode") or "")
-    if mode.startswith("show_") and mode.endswith("_form"):
-        return ("I can look things up by phone, but creating or editing "
-                "records needs the web app.")
-    raw = str(data.get("output") or "").strip()
-    if not raw:
-        detail = str(data.get("detail") or "").strip()
-        if "read-only" in detail.lower():
-            return ("I can look things up by phone, but I can't create, edit "
-                    "or delete records here — use the web app for changes.")
-        # The CRM had nothing, but the question may not have been a CRM
-        # question at all. This tier routes STRAIGHT to the record agents and
-        # never consulted the knowledge base, so an operator asking "what's our
-        # return policy" — a question every other tier answers — got "nothing
-        # came back". Staff know less about the published policies than
-        # customers do, not more, so falling back to the KB here is the
-        # obvious behaviour, not a special case.
-        logger.info(f"[voice] operator question had no CRM answer — trying the "
-                    f"knowledge base: {heard[:60]!r}")
-        return await asyncio.to_thread(_kb_answer, sess, heard, None)
-    if raw.lstrip().startswith("### ERROR") or "Validation failed for sp_" in raw:
-        logger.warning(f"[voice] agent error for {sess['from']}: {raw[:200]}")
-        return ("That didn't come back cleanly — try asking with a name, for "
-                "example: show the latest order for David Chen.")
-    try:
-        from app.core.graph_utils import _get_llm
-        resp = await asyncio.to_thread(_get_llm(tier="lite").invoke, [
-            {"role": "system", "content":
-                "Condense this CRM answer so it can be SPOKEN to an "
-                "authorized internal operator on a phone call. Under 90 "
-                "words, plain conversational text — no markdown, tables, "
-                "links or symbols. Keep names, amounts, dates and statuses "
-                "EXACT; never invent a detail that isn't there. Lead with "
-                "the answer itself."},
-            {"role": "user", "content": f"Question: {heard[:200]}\n\n"
-                                        f"CRM answer:\n{raw[:3000]}\n\nSpoken:"},
-        ])
-        text = (resp.content if hasattr(resp, "content") else str(resp)).strip()
-        return text[:700] if text else re.sub(r"[#*_`|]", " ", raw)[:400]
-    except Exception as exc:
-        logger.warning(f"[voice] operator condense failed: {exc}")
-        return re.sub(r"[#*_`|]", " ", raw)[:400]
-
-
-# ============================================================================
 # VERIFICATION — possession of the number ON FILE (OTP by SMS, entered DTMF)
 # ============================================================================
 
@@ -2074,8 +1949,8 @@ def undo_profile_update(ap: Dict[str, Any]) -> Dict[str, Any]:
 #   someone whose name, address and email the caller could not already state.
 
 def cancel_enabled() -> bool:
-    """Read PER CALL, not at import, for the same reason `_operator_numbers()`
-    is: an env fix should apply without a restart, and — more importantly here —
+    """Read PER CALL, not at import: an env fix should apply without a
+    restart, and — more importantly here —
     a ROLLBACK should take effect immediately.
 
     This flag is coupled to a knowledge-base article. While it is on, the KB
@@ -3938,8 +3813,6 @@ def open_call(call_sid: str, from_number: str) -> Dict[str, Any]:
     emitting the event twice."""
     sess = _session(call_sid, from_number)
     sess["from"] = from_number
-    if _is_operator(from_number):
-        sess["tier"] = "operator"
     _emit_call_received(from_number, call_sid)
     logger.info(f"[voice] inbound support call from {from_number or '?'} "
                 f"(tier {sess['tier']})")
@@ -4045,9 +3918,7 @@ async def take_turn(call_sid: str, heard: str) -> Tuple[str, str]:
         _close_call(sess, "caller ended the conversation")
         return bye, "hangup"
 
-    if sess["tier"] == "operator":
-        reply = await _operator_answer(sess, heard)   # internal line: English
-    elif sess["tier"] == "customer":
+    if sess["tier"] == "customer":
         reply = await _customer_answer(sess, heard)
     elif _WANTS_ACCOUNT_RE.search(heard):
         sess["pending_question"] = heard
@@ -4371,7 +4242,7 @@ def voice_support_status():
 
     return {"enabled": ENABLED, "otp_ttl_seconds": OTP_TTL,
             "otp_attempts": OTP_ATTEMPTS, "max_turns": MAX_TURNS,
-            "operator_numbers": len(_operator_numbers()),
+            "operator_tier": "removed",
             "active_calls": len(_CALLS),
             "order_cancellation": {
                 "enabled": cancel_enabled(),

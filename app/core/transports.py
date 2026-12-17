@@ -4,9 +4,12 @@ Each transport is a THIN edge: receive a provider's native webhook, translate it
 through a Phase-2 adapter (channel_adapters.capture_*), and drive the natural
 response for that side of the business:
 
-  EXTERNAL  WhatsApp  → capture_whatsapp → the customer conversation → a
-            KB-grounded auto-reply (reuses the SMS composer — WhatsApp is
-            conversational text, same as SMS).
+  EXTERNAL  WhatsApp  → NOT SUPPORTED. Both WhatsApp routes refuse every request
+            with HTTP 410 before reading it (owner decision 2026-11-15: WhatsApp
+            disabled, provider deferred; finding NEW-01). The refusal reads no
+            configuration, so no environment variable can restore the route. A
+            future integration is new code, written against a reviewed design
+            that verifies the provider's signature before any side effect.
   INTERNAL  Slack / Teams → capture_slack/teams → the employee conversation →
             the ORCHESTRATOR answers ("what happened with Acme?") from the whole
             CRM, and the reply threads back.
@@ -61,8 +64,15 @@ CONFIG (env)
   TEAMS_INBOUND_SECRET   ''  shared bearer secret authenticating Teams activities
   MICROSOFT_APP_ID       ''  Bot Framework app id — enables Teams outbound (#8)
   MICROSOFT_APP_PASSWORD ''  Bot Framework app secret
-  WHATSAPP_VERIFY_TOKEN  ''  Meta webhook GET verification challenge token
-  TRANSPORTS_ENABLED      1  master kill switch for all transport webhooks
+  TRANSPORTS_ENABLED      0  master switch for the Slack and Teams webhooks. The
+                             default is OFF, so deleting the variable cannot
+                             re-enable them. Turning it on in a deployed
+                             environment is refused at startup (release guard
+                             `transport_containment`): this is a DELIBERATE,
+                             TEMPORARY global restriction that also covers Slack
+                             and Teams, not a decision to retire them. Relaxing it
+                             is a separate future decision and a reviewed code
+                             change. WhatsApp is refused regardless.
   TRANSPORTS_RATE_LIMIT  20  inbound messages per (channel, user) per 10 minutes
   TRANSPORTS_DEV_INSECURE 0  dev only: accept internal webhooks with no secret set
   TRANSPORTS_ALLOW_UNLINKED_INTERNAL 0  dev only: let unlinked staff ids ask the CRM
@@ -81,7 +91,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse
 
 from app.core import channel_adapters, conversations, identity
 
@@ -92,7 +102,9 @@ def _flag(name: str, default: str = "1") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
-ENABLED = _flag("TRANSPORTS_ENABLED", "1")
+# Default OFF (was "1"): with the old default, deleting TRANSPORTS_ENABLED=0 from
+# the deployment's variables silently re-enabled the inbound webhooks.
+ENABLED = _flag("TRANSPORTS_ENABLED", "0")
 # Dev escape hatches — both default OFF so production is fail-closed by default.
 _DEV_INSECURE = _flag("TRANSPORTS_DEV_INSECURE", "0")
 _ALLOW_UNLINKED_INTERNAL = _flag("TRANSPORTS_ALLOW_UNLINKED_INTERNAL", "0")
@@ -204,88 +216,34 @@ def _authorize_internal(channel: str, user: str) -> Tuple[bool, Optional[str]]:
 
 
 # ============================================================================
-# EXTERNAL — WhatsApp (Twilio form OR Meta Cloud JSON)
+# EXTERNAL — WhatsApp: refused in code (finding NEW-01)
 # ============================================================================
+#
+# The previous handler verified no provider signature, so anyone could record
+# consent for any number, write into that number's customer conversation and
+# receive the composed reply. WhatsApp is disabled by owner decision and no
+# provider is wired, so both routes now refuse.
+#
+# The refusal is deliberately inert: it does not read the request body, the
+# query string or any environment variable, and it calls nothing. Its whole
+# behaviour is one constant response, so no configuration, sender number or
+# request content can change what it does. The routes stay registered (rather
+# than being removed) so the refusal is explicit, declared in route_exposure,
+# and covered by tests that fail if anything is added to these handlers.
 
-def _parse_whatsapp(form: Dict[str, str], body_json: Any) -> Tuple[Optional[str], Optional[str]]:
-    # Twilio: application/x-www-form-urlencoded, From='whatsapp:+1…', Body='…'
-    if form and form.get("From"):
-        return form.get("From", "").replace("whatsapp:", "").strip(), form.get("Body", "")
-    # Meta WhatsApp Cloud API: entry[].changes[].value.messages[]
-    try:
-        v = body_json["entry"][0]["changes"][0]["value"]
-        msg = v["messages"][0]
-        frm = msg["from"]
-        frm = frm if frm.startswith("+") else "+" + frm
-        return frm, (msg.get("text") or {}).get("body", "")
-    except Exception:
-        return None, None
+_WHATSAPP_REFUSAL = {"ok": False, "error": "whatsapp_inbound_not_supported"}
 
 
 @router.get("/whatsapp/inbound")
-def whatsapp_verify(request: Request):
-    """Meta webhook verification handshake (GET with hub.challenge)."""
-    q = request.query_params
-    tok = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
-    if q.get("hub.mode") == "subscribe" and tok and q.get("hub.verify_token") == tok:
-        return PlainTextResponse(q.get("hub.challenge", ""))
-    return PlainTextResponse("forbidden", status_code=403)
+def whatsapp_verify():
+    """Refused: WhatsApp is not supported (no provider handshake exists)."""
+    return JSONResponse(_WHATSAPP_REFUSAL, status_code=410)
 
 
 @router.post("/whatsapp/inbound")
-async def whatsapp_inbound(request: Request):
-    """Inbound WhatsApp → thread into the sender's ONE customer conversation and
-    reply with a KB-grounded answer (draft unless a WhatsApp sender is wired)."""
-    if not ENABLED:
-        return JSONResponse({"ok": False, "error": "transports disabled"}, status_code=503)
-    form: Dict[str, str] = {}
-    body_json: Any = None
-    ctype = request.headers.get("content-type", "")
-    if "application/json" in ctype:
-        try:
-            body_json = await request.json()
-        except Exception:
-            body_json = None
-    else:
-        form = dict((await request.form()))
-    sender, text = _parse_whatsapp(form, body_json)
-    if not sender:
-        return JSONResponse({"ok": False, "error": "no WhatsApp sender/body"}, status_code=400)
-
-    cap = channel_adapters.capture_whatsapp(sender, text or "")
-
-    # Opt-out keywords, ahead of the assistant — the same rule as inbound SMS.
-    # WhatsApp has NO outbound sender wired today (the reply below is drafted,
-    # not sent), so this cannot yet stop a message going out. It is here anyway
-    # because the WITHDRAWAL must be recorded the moment it is expressed: when
-    # a sender is eventually wired, consent.allows("whatsapp", …) must already
-    # know about everyone who said stop, not start from an empty list.
-    try:
-        from app.core import consent
-        verdict = consent.classify_inbound(text or "")
-        if verdict:
-            consent.record("whatsapp", sender, verdict,
-                           reason=f"inbound keyword: {(text or '')[:40]}",
-                           source="inbound_whatsapp", actor=sender)
-            logger.info(f"[transports] WhatsApp {verdict} recorded for {sender}")
-            return JSONResponse(_thread_and_reply(
-                cap, "whatsapp",
-                ("You have been unsubscribed and will receive no further "
-                 "marketing messages. Reply START to resubscribe."
-                 if verdict == "opted_out" else
-                 "You are resubscribed. Reply STOP to unsubscribe."),
-                {"sent": False, "reason": "consent confirmation (drafted — no "
-                                          "WhatsApp sender wired)"}))
-    except Exception as exc:                                # noqa: BLE001
-        logger.warning(f"[transports] whatsapp consent check skipped: {exc}")
-    # Reuse the SMS composer — WhatsApp is conversational text, same tier logic.
-    from app.core.telephony import _compose_sms_reply
-    reply = await _compose_sms_reply(sender, text or "", sender_e164=sender)
-    # Real WhatsApp send is provider-specific + gated; draft otherwise.
-    sent = {"sent": False, "reason": "no WhatsApp sender configured (drafted)"}
-    logger.info(f"[transports] WhatsApp inbound from {sender} → conv "
-                f"{(cap or {}).get('conversation_id', '?')[:8]}")
-    return JSONResponse(_thread_and_reply(cap, "whatsapp", reply, sent))
+def whatsapp_inbound():
+    """Refused: WhatsApp is not supported. Returns before reading the request."""
+    return JSONResponse(_WHATSAPP_REFUSAL, status_code=410)
 
 
 # ============================================================================
@@ -753,7 +711,7 @@ def transports_status():
             "dev_insecure": _DEV_INSECURE,
             "allow_unlinked_internal": _ALLOW_UNLINKED_INTERNAL,
             "rate_limit": f"{_RATE_LIMIT}/{_RATE_WINDOW}s per (channel,user)",
-            "whatsapp": {"meta_verify": bool(os.getenv("WHATSAPP_VERIFY_TOKEN"))},
+            "whatsapp": {"inbound": "refused: not supported"},
             "slack": {"signing_secret": bool(os.getenv("SLACK_SIGNING_SECRET")),
                       "bot_token": bool(os.getenv("SLACK_BOT_TOKEN")),
                       "open_channels": len(_SLACK_OPEN_CHANNELS),

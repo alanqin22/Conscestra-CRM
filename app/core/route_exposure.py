@@ -105,10 +105,18 @@ _GUEST_DEMO = ("Issues the shared guest demo session. It cannot require a "
                "session it issues is confined by the guest boundary to an "
                "allowlist of read routes, with AI caps.")
 
-_WEBHOOK = ("Inbound provider webhook. The sender is WhatsApp, Slack, Teams or "
-            "Telnyx, none of which can present a CRM session. Authenticity is "
-            "established by the provider's own signature or shared secret, not "
-            "by this layer.")
+_WEBHOOK = ("Inbound provider webhook. The sender is Slack, Teams or a "
+            "telephony carrier, none of which can present a CRM session. "
+            "Authenticity is established by the provider's own signature or "
+            "shared secret, not by this layer.")
+
+_REFUSED_IN_CODE = ("Refused in code: returns HTTP 410 before reading the request, "
+                    "reads no configuration and has no side effect (finding "
+                    "NEW-01; owner decision 2026-11-15, WhatsApp disabled and "
+                    "provider deferred). Re-enabling it requires new code that "
+                    "verifies the provider's signature before any side effect, "
+                    "an independent security review, and a separate owner "
+                    "decision.")
 
 _CUSTOMER_SCOPED = ("Customer self-service, scoped to the caller's own records "
                     "by `write_guard.set_customer_scope`. The caller is "
@@ -262,8 +270,8 @@ UNGATED_ROUTES: Dict[str, str] = {
     "GET /auth/guest/status": _FEATURE_FLAG,
 
     # Inbound provider webhooks
-    "GET /whatsapp/inbound": _WEBHOOK,
-    "POST /whatsapp/inbound": _WEBHOOK,
+    "GET /whatsapp/inbound": _REFUSED_IN_CODE,
+    "POST /whatsapp/inbound": _REFUSED_IN_CODE,
     "POST /slack/events": _WEBHOOK,
     "POST /slack/interactive": _WEBHOOK,
     "POST /teams/messages": _WEBHOOK,

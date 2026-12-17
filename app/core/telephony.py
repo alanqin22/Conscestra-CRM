@@ -44,14 +44,15 @@ TRIAL NOTES: a Twilio trial only reaches VERIFIED numbers and prefixes
 messages with "Sent from your Twilio trial account". A funded Telnyx account
 reaches any number. Rotate secrets after sharing them anywhere.
 
-TIERED INBOUND REPLIES: inbound SMS is a PUBLIC channel — the carrier
-signature proves the request came from the carrier, NOT who texted, and
-caller ID is spoofable. So live CRM data is released only to the explicit
-`SMS_OPERATOR_NUMBERS` allowlist (staff), which routes through the
-in-process orchestrator (accounts, contacts, leads, opportunities, orders,
-products, activities, accounting, analytics). Every other sender keeps the
-KB-grounded, PII-masked customer reply that never touches the database.
-Empty allowlist (the default) = nobody gets CRM data — KB for all.
+INBOUND REPLIES: inbound SMS is a PUBLIC channel. The carrier signature
+proves the request came from the carrier, NOT who texted, and caller ID is
+spoofable. Every sender therefore receives the KB-grounded, PII-masked reply,
+which never touches CRM records. There is no staff tier by telephone number:
+the former `SMS_OPERATOR_NUMBERS` allowlist granted live CRM read access on a
+caller-ID match and was removed (finding NEW-02). The variable is retired; the
+release guard refuses a deployed start if it holds a value. Staff access over
+the phone, if it is ever wanted, needs a verified identity under the D-03
+design, not another channel attribute.
 
 CONFIG (env)
   TELEPHONY_PROVIDER   telnyx   telnyx | twilio (which carrier is live).
@@ -60,8 +61,6 @@ CONFIG (env)
                                 silently treated as the other carrier.
   SMS_AUTOSEND    0   1 = really send SMS/calls; else draft as owner tasks
   SMS_AUTOREPLY   1   inbound webhook replies with the LLM/KB answer
-  SMS_OPERATOR_NUMBERS  ''  comma-separated E.164 staff numbers that may
-                            query the LIVE CRM over SMS (blank = none)
   -- Twilio --  TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_FROM_NUMBER
   -- Telnyx --  TELNYX_API_KEY / TELNYX_FROM_NUMBER
                 TELNYX_FROM_POOL  optional comma-separated list of EVERY sender
@@ -772,133 +771,22 @@ def _match_sender(phone_e164: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
-def _operator_numbers() -> set:
-    """E.164 numbers allowed to query the LIVE CRM over SMS.
-
-    Read per call (not cached at import) so the allowlist can be corrected
-    with a restart-free env reload, and so an empty/blank value can never
-    silently widen to 'everyone'."""
-    out = set()
-    for part in os.getenv("SMS_OPERATOR_NUMBERS", "").split(","):
-        n = normalize_phone(part.strip())
-        if n:
-            out.add(n)
-    return out
-
-
-def _is_operator(sender_e164: Optional[str]) -> bool:
-    """Fail-closed: unknown/blank sender is never an operator."""
-    return bool(sender_e164) and sender_e164 in _operator_numbers()
-
-
-# Bare acknowledgements carry no routable keyword, so the orchestrator's
-# keyword router would drop them on its catch-all agent (activities) — which
-# then invents a write from the session's leftover context. Follow-ups stay
-# with whichever agent the sender was last talking to instead.
-_SMS_FOLLOWUP_RE = re.compile(
-    r"^\s*(y|yes|yep|yeah|yup|ok|okay|sure|please|thanks|thank\s+you|"
-    r"do\s+it|go\s+ahead|confirm|correct|right)\b[\s,.!]*(please|thanks)?"
-    r"[\s,.!?]*$", re.IGNORECASE)
-
-# sender E.164 → agent endpoint last used, so a follow-up has somewhere to go.
-_LAST_AGENT: Dict[str, str] = {}
-
-
-def _route_sms(sender_e164: str, body: str) -> str:
-    """Intent-route (LLM with keyword fallback — Orchestrator v2), but keep
-    bare follow-ups on the sender's last agent. Blocking; call off-loop."""
-    from app.core.intent_router import route
-    if _SMS_FOLLOWUP_RE.match(body or "") and sender_e164 in _LAST_AGENT:
-        return _LAST_AGENT[sender_e164]
-    path = route(body).endpoint
-    _LAST_AGENT[sender_e164] = path
-    return path
-
-
-async def _compose_operator_reply(sender_e164: str, body: str) -> str:
-    """OPERATOR TIER — answer from the live CRM, READ-ONLY.
-
-    Routes the question through the orchestrator's keyword router to the
-    owning agent in-process (ASGI, no network hop, no admin token needed),
-    then condenses that agent's markdown answer down to SMS size. Internal
-    data is intentionally NOT masked here — this tier is staff-only.
-
-    Writes are refused: caller ID is spoofable and a misrouted word ("yes")
-    is enough for an agent's NL router to resolve a create, so the session is
-    marked a read-only channel. That runs every SP the agent reaches inside a
-    PostgreSQL read-only transaction — enforcement the agent cannot talk its
-    way past, and which does not rely on the write-mode blocklist."""
-    from app.agents.orchestrator.router import _call_agent
-    from app.core.write_guard import WritePermissionError, set_readonly_channel
-
-    set_readonly_channel("sms")
-    path = await asyncio.to_thread(_route_sms, sender_e164, body)
-    logger.info(f"[telephony] operator SMS from {sender_e164} → {path}")
-    try:
-        data = await _call_agent(path, body, f"sms-{sender_e164}")
-    except WritePermissionError:
-        return ("I can look things up by text, but I can't create, edit or "
-                "delete records here — use the web app for changes.")
-
-    # A write blocked deeper in the stack comes back as the router's 403 body
-    # rather than an exception, and UI-form modes ('show_lead_form') are a
-    # browser affordance — over SMS there is no form to open. Both mean the
-    # same thing to a texter: this channel reads, it doesn't write.
-    mode = str(data.get("mode") or (data.get("rawParams") or {}).get("mode") or "")
-    if mode.startswith("show_") and mode.endswith("_form"):
-        return ("I can look things up by text, but creating or editing records "
-                "needs the web app.")
-
-    raw = str(data.get("output") or "").strip()
-    if not raw:
-        detail = str(data.get("detail") or "").strip()
-        if "read-only" in detail.lower():
-            return ("I can look things up by text, but I can't create, edit or "
-                    "delete records here — use the web app for changes.")
-        return "No answer came back from the CRM for that — try rephrasing?"
-    # Never text a raw stored-procedure stack trace.
-    if raw.lstrip().startswith("### ERROR") or "Validation failed for sp_" in raw:
-        logger.warning(f"[telephony] agent error for {sender_e164}: {raw[:200]}")
-        return ("That didn't come back cleanly — try asking with a name, e.g. "
-                "'show the latest order for David Chen'.")
-    try:
-        from app.core.graph_utils import _get_llm
-        resp = await asyncio.to_thread(_get_llm(tier="lite").invoke, [
-            {"role": "system", "content":
-                "Condense this CRM answer into ONE SMS for an authorized "
-                "internal operator. Under 300 characters, plain text — no "
-                "markdown, tables or links. Keep names, amounts, dates and "
-                "statuses EXACT; never invent a detail that isn't there. "
-                "Lead with the answer itself."},
-            {"role": "user", "content": f"Question: {body[:200]}\n\n"
-                                        f"CRM answer:\n{raw[:3000]}\n\nSMS:"},
-        ])
-        text = (resp.content if hasattr(resp, "content") else str(resp)).strip()
-        return text[:300] if text else raw[:300]
-    except Exception as exc:
-        # The data is already in hand — degrade to a truncated raw answer
-        # rather than losing the reply to a wording failure.
-        logger.warning(f"[telephony] operator condense failed: {exc}")
-        return raw[:300]
+# The staff OPERATOR tier that used to live here answered live CRM questions for
+# any sender whose caller ID matched SMS_OPERATOR_NUMBERS. Caller ID is
+# spoofable, so it was removed with its routing helpers (finding NEW-02).
+# Every sender now takes the KB-grounded path in _compose_sms_reply.
 
 
 async def _compose_sms_reply(sender_display: str, body: str,
                              sender_e164: Optional[str] = None) -> str:
     """KB-grounded, PII-safe, SMS-sized auto-reply (fallback: plain ack).
 
-    Staff numbers on the SMS_OPERATOR_NUMBERS allowlist get the live-CRM
-    tier instead; every other sender stays on the KB-only path below."""
+    The same path for every sender: no telephone number grants staff access
+    (finding NEW-02). `sender_e164` is kept for the existing call sites."""
     ack = ("Thanks for your message — the Conscestra CRM team has it and "
            "will follow up shortly.")
     if not AUTOREPLY:
         return ack
-    if _is_operator(sender_e164):
-        try:
-            return await _compose_operator_reply(sender_e164, body)
-        except Exception as exc:
-            logger.warning(f"[telephony] operator reply failed: {exc}")
-            return ("I couldn't reach the CRM just now — please try again "
-                    "in a moment.")
     try:
         from app.core import knowledge, privacy
         from app.core.graph_utils import _get_llm
@@ -1033,15 +921,15 @@ async def _bridge_inbound_sms(sender: str, body: str,
             conn.close()
         except Exception as exc:
             logger.warning(f"[telephony] sms.received emit skipped: {exc}")
-    logger.info(f"[telephony] inbound SMS from {sender} via {via} "
-                f"({(who or {}).get('kind') or 'unmatched'}"
-                f"{', operator' if _is_operator(sender) else ''})")
+    # No sender number at INFO (finding NEW-11): the match kind is enough here.
+    logger.info(f"[telephony] inbound SMS via {via} "
+                f"({(who or {}).get('kind') or 'unmatched'})")
     reply = await _compose_sms_reply(display, body, sender_e164=sender)
-    # Unified customer memory: remember the exchange for a MATCHED sender
-    # (customers only — operator traffic is staff querying the CRM, not a
-    # customer conversation). Recall never serves unverified SMS; writing is
-    # safe because a spoofed sender gains nothing by planting a question.
-    if who and not _is_operator(sender):
+    # Unified customer memory: remember the exchange for a MATCHED sender.
+    # Recall never serves unverified SMS; writing is safe because a spoofed
+    # sender gains nothing by planting a question. (The former exclusion of
+    # operator numbers went with the operator tier, finding NEW-02.)
+    if who:
         try:
             from app.core import customer_memory
             customer_memory.remember_later(
