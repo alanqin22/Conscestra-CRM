@@ -394,7 +394,12 @@ def main() -> int:
         if rc != 0:
             print("  controls: FAILED")
             for l in out.splitlines():
-                if l.startswith("FAILED"):
+                # ERROR lines as well as FAILED lines. pytest reports a test whose
+                # fixture or setup raised as ERROR, not FAILED, and the `-rsfE`
+                # summary already emits both; printing only FAILED left a run
+                # reporting "11 errors" without naming any of them (CI run
+                # 50828248905). This changes what is printed, never the verdict.
+                if l.startswith(("FAILED", "ERROR")):
                     # 110 characters cut these lines mid-NODE-ID -- the test
                     # names here reach 145 with their class path, so the width
                     # truncated the only part that says what failed. The reason
