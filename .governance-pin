@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-ad608a999049fc67d0075637a624bd92d82cc72f
+4c77d57299ffddebcc70e5825b37eef97f57b766
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -994,3 +994,8 @@ ad608a999049fc67d0075637a624bd92d82cc72f
 # applied, after the owner applied it to Railway. A direct child of 3d62888.
 #
 # NO SQL RUNS because of this pin advance.
+
+# 4c77d57 -- adds the three control tests that the paired application commit names in
+# verify_gate.CONTROL_TESTS: NEW-01 WhatsApp refusal, NEW-02 removal of staff access by
+# telephone number, and transport containment as a startup invariant. Runtime governance
+# content is unchanged from ad608a9; only these test files are added (DR-1).
