@@ -138,7 +138,7 @@ jobs:
             exit 1
           fi
 
-      - run: python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-dev.txt
+      - run: 'python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-dev.txt'
       - run: python -m pip check
 
       # Broadest signal available without a schema: if a module fails to
@@ -293,7 +293,7 @@ jobs:
       - uses: actions/setup-python@v5
         # 3.12+ required — see the import-check job above.
         with: { python-version: '3.12.16', cache: pip }
-      - run: python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-dev.txt
+      - run: 'python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-dev.txt'
       - run: python -m pip check
 
       # Build the CI database from the declared chain. verify_invariants below
