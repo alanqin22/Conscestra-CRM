@@ -120,7 +120,7 @@ jobs:
         # Railway runs 3.12+, which is the only reason production works; CI was
         # testing a Python the product does not run on, and reported a red tick
         # that said nothing about the deployed environment.
-        with: { python-version: '3.12', cache: pip }
+        with: { python-version: '3.12.16', cache: pip }
 
       - name: Detect base schema
         id: detect_schema
@@ -138,7 +138,8 @@ jobs:
             exit 1
           fi
 
-      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-dev.txt
+      - run: python -m pip check
 
       # Broadest signal available without a schema: if a module fails to
       # import, everything downstream is meaningless anyway.
@@ -291,8 +292,9 @@ jobs:
           git -C governance remote remove origin
       - uses: actions/setup-python@v5
         # 3.12+ required — see the import-check job above.
-        with: { python-version: '3.12', cache: pip }
-      - run: pip install -r requirements.txt -r requirements-dev.txt
+        with: { python-version: '3.12.16', cache: pip }
+      - run: python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements-dev.txt
+      - run: python -m pip check
 
       # Build the CI database from the declared chain. verify_invariants below
       # asserts SQL-layer controls and must see a schema built from MIGRATIONS
