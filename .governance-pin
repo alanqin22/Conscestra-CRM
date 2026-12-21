@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-4c77d57299ffddebcc70e5825b37eef97f57b766
+c1a3b5ffdfb1442b7c3cea14e91af7635df25c93
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -999,3 +999,8 @@
 # verify_gate.CONTROL_TESTS: NEW-01 WhatsApp refusal, NEW-02 removal of staff access by
 # telephone number, and transport containment as a startup invariant. Runtime governance
 # content is unchanged from ad608a9; only these test files are added (DR-1).
+
+# c1a3b5f -- the NEW-01 control builds its disposable database from the committed baseline
+# alone. The shared builder's out-of-band SQL grants to crm_readonly, which the gate's CI
+# cluster does not have, so the control errored in setup (GA-F03). Only that test file
+# changes; runtime governance content is unchanged from ad608a9. A direct child of 4c77d57.
