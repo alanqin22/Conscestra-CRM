@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-3539f9ed13596b0af709d8565b847de5d2b4ebb7
+242cc770a65fbae86735f0d7867cdf82438f273f
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1008,3 +1008,7 @@
 # 3539f9e -- ZI-F1: password sign-in fails closed on a missing hash. Adds
 # sql/zi_f1_signin_fail_closed.sql (PENDING DEPLOYMENT; not in REQUIRED_MIGRATIONS) and its
 # control test. No runtime governance file changes. A direct child of c1a3b5f.
+
+# 242cc77 -- declares _PENDING_ZI_F1_SIGNIN in the governed disposition vocabulary
+# (tests/test_sql_disposition_governance.py), which the classification of
+# zi_f1_signin_fail_closed.sql requires. Test file only. A direct child of 3539f9e.
