@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-c1a3b5ffdfb1442b7c3cea14e91af7635df25c93
+3539f9ed13596b0af709d8565b847de5d2b4ebb7
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1004,3 +1004,7 @@ c1a3b5ffdfb1442b7c3cea14e91af7635df25c93
 # alone. The shared builder's out-of-band SQL grants to crm_readonly, which the gate's CI
 # cluster does not have, so the control errored in setup (GA-F03). Only that test file
 # changes; runtime governance content is unchanged from ad608a9. A direct child of 4c77d57.
+
+# 3539f9e -- ZI-F1: password sign-in fails closed on a missing hash. Adds
+# sql/zi_f1_signin_fail_closed.sql (PENDING DEPLOYMENT; not in REQUIRED_MIGRATIONS) and its
+# control test. No runtime governance file changes. A direct child of c1a3b5f.

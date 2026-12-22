@@ -2074,6 +2074,18 @@ _APPLIED_DEFINER_SEARCHPATH_TEMP_DEMOTION = (
     "its sentence that no database had the artifact was true until the "
     "execution and is kept as the record of that rather than rewritten.")
 
+# ZI-F1 (CRITICAL). Same lifecycle marker; NOT a claim that production has run it.
+_PENDING_ZI_F1_SIGNIN = (
+    "PENDING DEPLOYMENT -- authored 2026-12-22 and applied only to throwaway "
+    "test databases. sp_signin_multi_table accepted ANY password for a "
+    "password credential with a NULL hash (crypt() of NULL is NULL, and NULL "
+    "IS DISTINCT FROM NULL is false). This file adds the one missing condition "
+    "and a CHECK constraint so such a credential cannot exist. Production was "
+    "measured read-only on 2026-12-22: live body identical to the baseline, 0 "
+    "NULL-hash password credentials. Move to REQUIRED_MIGRATIONS in the SAME "
+    "change that records its Railway application, and not before.")
+
+
 OUT_OF_BAND_SQL: Dict[str, str] = {
     "account_intelligence.sql": _SCHEMA_OOB,
     "accounting_invoice_pipeline.sql": (
@@ -2258,6 +2270,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "synthetic_order_provenance.sql": _PENDING_SYNTHETIC_ORDER_PROVENANCE,
     "cancelled_not_invoiceable.sql": _PENDING_CANCELLED_NOT_INVOICEABLE,
     "cancellation_reversal.sql": _APPLIED_LOCAL_CANCELLATION_REVERSAL,
+    "zi_f1_signin_fail_closed.sql": _PENDING_ZI_F1_SIGNIN,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,

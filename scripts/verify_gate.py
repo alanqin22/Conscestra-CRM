@@ -121,6 +121,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_new01_whatsapp_refused.py",  # WhatsApp inbound refused in code (NEW-01)
     "test_new02_no_staff_by_number.py",  # no staff access by telephone number (NEW-02)
     "test_release_guard_containment.py",  # containment is a startup invariant; webhooks name verifiers
+    "test_zi_f1_signin_fail_closed.py",  # sign-in refuses a NULL hash (ZI-F1)
 ])
 
 
