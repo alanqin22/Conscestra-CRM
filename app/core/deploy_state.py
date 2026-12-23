@@ -268,6 +268,36 @@ REQUIRED_MIGRATIONS: List[str] = [
     # history does not support that: the file was authored on 2026-09-13,
     # sixteen days after the triggers were created, and it declares no object
     # the convergence migration does not already own.
+
+    # ── ZI-F1 (CRITICAL), password sign-in fails closed on a missing hash.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 04:33:47 UTC by the owner,
+    #    connected as postgres, through the reviewed apply tool (zif1_apply.py
+    #    sha256 b438fa74...). The function replacement, the CHECK constraint
+    #    and the ledger row were committed in one transaction; all three carry
+    #    the same transaction id. The pre-apply backup was the 2026-12-23 04:00
+    #    UTC dump, restore-verified independently before the apply.
+    #
+    #    Verified afterwards, read-only, from the catalogs rather than from the
+    #    apply's own report: function body md5 4ce6cdfc... (was cad237d2...),
+    #    owner, SECURITY DEFINER, configuration and ACL unchanged, constraint
+    #    auth_credentials_password_has_hash present and validated with the
+    #    reviewed definition, 7 credentials of which 0 are password credentials
+    #    without a hash. A full catalog comparison with the state read before
+    #    the apply found no other difference.
+    #
+    #    UNLIKE THE OUT-OF-BAND PROMOTIONS ABOVE, production's ledger already
+    #    holds this file's row: the apply tool wrote it in migrate.py's form
+    #    (checksum b57487e7b661fbfc, the first 16 hex digits of the file's
+    #    sha256). migrate.py therefore finds it recorded and does not replay
+    #    it, and the file must not change by a single byte from here on.
+    #
+    #    _PENDING_ZI_F1_SIGNIN is left defined and unused, as the earlier
+    #    pending markers were: its statement that only throwaway databases had
+    #    run the file was true until 2026-12-23 and is kept as that record.
+    "zi_f1_signin_fail_closed.sql",
 ]
 
 
@@ -2270,7 +2300,6 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "synthetic_order_provenance.sql": _PENDING_SYNTHETIC_ORDER_PROVENANCE,
     "cancelled_not_invoiceable.sql": _PENDING_CANCELLED_NOT_INVOICEABLE,
     "cancellation_reversal.sql": _APPLIED_LOCAL_CANCELLATION_REVERSAL,
-    "zi_f1_signin_fail_closed.sql": _PENDING_ZI_F1_SIGNIN,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,

@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-135a8b4547c579e4da2110d07b95293cb4bde18b
+a0d02bb6461134fc46b19df7b6b5291b37469db9
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1016,3 +1016,11 @@
 # 135a8b4 -- ZI-F1 migration refuses drifted function attributes, a second sign-in
 # overload or a same-name constraint with another definition, and re-checks its result before
 # commit (review ZIF1-R01/R02); controls Z11-Z16. A direct child of 242cc77.
+
+# a0d02bb -- ZI-F1 promoted. Railway executed sql/zi_f1_signin_fail_closed.sql on 2026-12-23;
+# the baseline now carries its three derived hunks (function condition, CHECK constraint,
+# ledger row b57487e7b661fbfc) and the ZI-F1 controls restore the pre-fix state from a
+# byte-exact fixture; Z17 checks the baseline itself. A direct child of 135a8b4.
+#
+# NO SQL RUNS on production because of this pin advance: its ledger already records the file
+# with the same checksum, so migrate.py finds nothing to apply.
