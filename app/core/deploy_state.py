@@ -354,12 +354,53 @@ REQUIRED_MIGRATIONS: List[str] = [
     #    NOT TOUCHED, AND OPEN (B3a-F01, B3a-F02): auth_owner also holds INSERT,
     #    UPDATE and DELETE on the table (observed 2026-12-23: LOGIN, no
     #    password, no session), and crm_readonly can read the hash columns.
+    #    B3a-F01 was closed later the same day by b3a_f01_auth_owner_retire.sql
+    #    (below); B3a-F02 remains open.
     #
     #    REVERSAL HAZARD: sql/app_role.sql grants SELECT, INSERT, UPDATE and
     #    DELETE ON ALL TABLES IN SCHEMA public to crm_app. Running it again
     #    re-opens B3a. After any re-provisioning or restore, re-apply this file
     #    and run scripts/check_credential_write_scope.py.
     "b3a_auth_credentials_app_write_scope.sql",
+
+    # ── B3a-F01, the unused auth_owner and auth_service roles are retired.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 19:04:58 UTC by the owner,
+    #    connected as postgres, through the reviewed apply tool (f01_apply.py
+    #    sha256 3eb14537...), after a read-only verify by the same tool version
+    #    at 19:01 UTC had classified the reviewed original state: both roles
+    #    could log in (no password, no session, owning nothing) and auth_owner
+    #    held SELECT, INSERT, UPDATE and DELETE on auth_credentials and
+    #    password_reset_tokens. The pre-apply backup was the 2026-12-23 04:00
+    #    UTC dump (sha256 0ac86b97...), restore-verified. The revocation, both
+    #    ALTER ROLE ... NOLOGIN statements and the ledger row were committed in
+    #    one transaction.
+    #
+    #    Verified afterwards on new connections: both roles are NOLOGIN;
+    #    auth_owner holds no table or column privilege on either table; every
+    #    grant of every other role on the two tables (28, none to PUBLIC) is
+    #    identical before and after; acting as auth_owner, INSERT, UPDATE and
+    #    DELETE on each table and a read of each were refused, in a transaction
+    #    that was rolled back. A separate complete run at 19:06 UTC repeated
+    #    the behavioural check with the same result.
+    #
+    #    Production's ledger holds the row with checksum b74d0fe99872cb11.
+    #
+    #    ROLE ATTRIBUTES ARE CLUSTER-WIDE: NOLOGIN applies to every database on
+    #    the server. A role that does not exist is not an error; a database
+    #    built from the baseline on a cluster without these roles carries the
+    #    ledger row and nothing else.
+    #
+    #    REVERSAL HAZARD: sp/sp_auth.sql grants auth_owner SELECT, INSERT,
+    #    UPDATE and DELETE on both tables every time it runs, and creates both
+    #    roles WITH LOGIN where they do not exist (a new cluster, or a restore
+    #    onto one). Either re-opens B3a-F01. After any re-provisioning or
+    #    restore, re-apply this file and run
+    #    scripts/check_credential_write_scope.py, which reports a restored login
+    #    and a restored write separately.
+    "b3a_f01_auth_owner_retire.sql",
 ]
 
 
@@ -2247,7 +2288,6 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "ar_collections_settle_88pct.sql": _CORRECTION,
     "assignable_identity.sql": _SCHEMA_OOB,
     "audit_log_immutability.sql": _SCHEMA_OOB,
-    "b3a_f01_auth_owner_retire.sql": _PENDING_B3A_F01_AUTH_OWNER,
     # E4 — the two structural guards on the membership and owner primitives
     # (one active membership per owner; one owner row per employee).
     #

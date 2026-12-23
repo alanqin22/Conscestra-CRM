@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-110d8738f07c975120cf628334db43fe6c0a2318
+28fe7eeb99c4d232b355d91b1e36bede855af4b8
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1056,3 +1056,12 @@
 #
 # NO SQL RUNS because of this pin advance: production's ledger already
 # holds both rows.
+
+# 28fe7ee -- B3a-F01 PROMOTED. Railway executed the file on 2026-12-23; the
+# baseline now carries its ledger row (derived, schema unchanged because the
+# file changes privileges and role attributes only). The F01 test's grant
+# comparison reads table and column grants separately, and F7 tests the
+# extended scripts/check_credential_write_scope.py. A direct child of 110d873.
+#
+# NO SQL RUNS because of this pin advance: production's ledger already
+# holds the row.
