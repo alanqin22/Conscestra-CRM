@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-a0d02bb6461134fc46b19df7b6b5291b37469db9
+80f636ec2f092e8d17e315a8fb9bf6a29a3db94e
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1024,3 +1024,10 @@ a0d02bb6461134fc46b19df7b6b5291b37469db9
 #
 # NO SQL RUNS on production because of this pin advance: its ledger already records the file
 # with the same checksum, so migrate.py finds nothing to apply.
+
+# 80f636e -- ZIF1-O01: sp/sp_auth_v2.sql now carries the accepted ZI-F1 fix (body identical to
+# the migration); README.md designates the historical dumps and the pre-fix test fixture as
+# non-production artifacts; tests/test_zi_f1_no_vulnerable_signin_artifact.py fails if any active
+# SQL file restores the old definition. A direct child of a0d02bb.
+#
+# NO SQL RUNS because of this pin advance.
