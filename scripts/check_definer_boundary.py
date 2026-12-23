@@ -54,6 +54,45 @@ CLOSED, OPEN, UNDETERMINED = 0, 1, 2
 # writing, with the reason. "It is already open" is not a reason.
 PUBLIC_EXECUTE_ALLOWED: dict = {}
 
+# SECURITY DEFINER functions that no role other than the owner (and superusers)
+# may execute. Each is reached only through another SECURITY DEFINER function
+# that runs as the owner. A named grant, a grant through role membership or a
+# grant through PUBLIC is a failure, because a re-provisioning
+# (sql/app_role.sql GRANT EXECUTE ON ALL FUNCTIONS) or a re-creation under the
+# default privileges hands the privilege back without any error.
+OWNER_ONLY: dict = {
+    "public.sp_convert_signup_lead(uuid,uuid)": (
+        "ZI-F3: links any credential to the contact matched by a lead's email; "
+        "only fn_session_create_otp may call it"),
+}
+
+_OWNER_ONLY_HOLDERS = """
+    SELECT r.rolname::text
+      FROM pg_roles r, pg_proc p
+     WHERE p.oid = to_regprocedure(%s)
+       AND NOT r.rolsuper AND r.oid <> p.proowner
+       AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
+     ORDER BY 1
+"""
+
+
+def owner_only_failures(cur) -> list:
+    """Failures for OWNER_ONLY: a function that is absent, or that a role other
+    than its owner and the superusers can execute."""
+    failures = []
+    for sig, reason in OWNER_ONLY.items():
+        cur.execute("SELECT to_regprocedure(%s) IS NOT NULL", (sig,))
+        if not cur.fetchone()[0]:
+            failures.append("%s is absent; the owner-only list must be revisited" % sig)
+            continue
+        cur.execute(_OWNER_ONLY_HOLDERS, (sig,))
+        holders = [r[0] for r in cur.fetchall()]
+        if holders:
+            failures.append("%s is owner-only (%s) but executable by: %s"
+                            % (sig, reason, ", ".join(holders)))
+    return failures
+
+
 # Not ours. An extension owns its own functions and their privileges.
 EXTENSION_SCHEMAS = (
     "pg_catalog", "information_schema", "extensions", "pgbouncer",
@@ -133,12 +172,14 @@ def main(argv=None) -> int:
     failures: list = []
     advisories: list = []
     rows: list = []
+    owner_only: list = []
     dbname = None
     try:
         cur.execute("SELECT current_database()")
         dbname = cur.fetchone()[0]
         cur.execute(_POPULATION, (all_schemas, list(EXTENSION_SCHEMAS)))
         rows = cur.fetchall()
+        owner_only = owner_only_failures(cur)
     except Exception as exc:
         print("UNDETERMINED: catalogue unreadable: %s"
               % str(exc).strip().splitlines()[0], file=sys.stderr)
@@ -166,6 +207,8 @@ def main(argv=None) -> int:
                             % (sig, pub, pub_acl))
         if not pinned:
             advisories.append("%s has no search_path pin" % sig)
+
+    failures.extend(owner_only)
 
     # An empty census is not a pass.
     if not rows:

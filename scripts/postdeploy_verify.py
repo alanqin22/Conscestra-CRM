@@ -713,7 +713,12 @@ def main(argv: Optional[list] = None) -> int:
               # non-zero and is likewise a failure, by design: a check that
               # could not run is not a check that passed.
               ("security definer public-execute boundary",
-               "scripts.check_definer_boundary", ())]
+               "scripts.check_definer_boundary", ()),
+              # B3a: crm_app writes only the five reviewed auth_credentials
+              # columns. sql/app_role.sql restores full writes, so this catches
+              # a re-provisioning. Exit 2 (could not run) is a failure, as above.
+              ("credential write scope",
+               "scripts.check_credential_write_scope", ())]
 
     failures = list(early_fail)
     for name, module, args in stages:

@@ -118,6 +118,14 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_approval_executes_verified_row.py",  # an approval executes the row it verified
     "test_release_guard_transport_flags.py",  # dev transport flags block a deployed start
     "test_unmetered_model_is_refused.py",  # an unmeterable model is refused
+    "test_new01_whatsapp_refused.py",  # WhatsApp inbound refused in code (NEW-01)
+    "test_new02_no_staff_by_number.py",  # no staff access by telephone number (NEW-02)
+    "test_release_guard_containment.py",  # containment is a startup invariant; webhooks name verifiers
+    "test_zi_f1_signin_fail_closed.py",  # sign-in refuses a NULL hash (ZI-F1)
+    "test_zi_f1_no_vulnerable_signin_artifact.py",  # no active SQL restores the pre-ZI-F1 sign-in (ZIF1-O01)
+    "test_zi_f3_convert_signup_lead_owner_only.py",  # only the owner may run the signup conversion (ZI-F3)
+    "test_b3a_auth_credentials_app_write_scope.py",  # crm_app writes only five credential columns (B3a)
+    "test_b3a_f01_auth_owner_retire.py",  # unused auth roles cannot log in or write credentials (B3a-F01)
 ])
 
 
@@ -391,7 +399,12 @@ def main() -> int:
         if rc != 0:
             print("  controls: FAILED")
             for l in out.splitlines():
-                if l.startswith("FAILED"):
+                # ERROR lines as well as FAILED lines. pytest reports a test whose
+                # fixture or setup raised as ERROR, not FAILED, and the `-rsfE`
+                # summary already emits both; printing only FAILED left a run
+                # reporting "11 errors" without naming any of them (CI run
+                # 50828248905). This changes what is printed, never the verdict.
+                if l.startswith(("FAILED", "ERROR")):
                     # 110 characters cut these lines mid-NODE-ID -- the test
                     # names here reach 145 with their class path, so the width
                     # truncated the only part that says what failed. The reason
