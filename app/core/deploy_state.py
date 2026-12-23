@@ -1929,6 +1929,9 @@ _CATCHUP = (
 # filename -> why it is NOT a governed migration. Reasons beginning REVIEW are
 # open questions for a human, not settled answers.
 _APPLIED_APP_DEFINER_FUNCTION_GRANTS = (
+    "REVISED 2026-12-23 (ZI-F3): the file no longer grants "
+    "sp_convert_signup_lead, so it now names nineteen functions. The text "
+    "below describes the 2026-10-20 application of the earlier file. "
     "APPLIED TO PRODUCTION (`railway`) on 2026-10-20 01:12:55 UTC, with a "
     "schema_migrations row, because it was applied through migrate.py while "
     "it was briefly declared governed. It is out-of-band now and migrate "
@@ -1948,6 +1951,12 @@ _APPLIED_APP_DEFINER_FUNCTION_GRANTS = (
 )
 
 _APPLIED_DEFINER_PUBLIC_EXECUTE_BOUNDARY = (
+    "REVISED 2026-12-23 (ZI-F3): sp_convert_signup_lead is owner-only. It is "
+    "still closed to PUBLIC, it is exempt from the application-grant checks, "
+    "and crm_app holding EXECUTE on it stops the file. On a restored database "
+    "the sequence is auth_otp_trust_boundary.sql, app_definer_function_grants.sql, "
+    "this file, then zi_f3_convert_signup_lead_owner_only.sql. The text below "
+    "describes the 2026-10-20 application of the earlier file. "
     "APPLIED TO PRODUCTION (`railway`) on 2026-10-20 01:12:55 UTC, with a "
     "schema_migrations row, for the same reason as its grant pair. "
     "VERIFIED ON THE OBJECTS, not on the row, on 2026-10-24: of the "
@@ -2114,6 +2123,19 @@ _PENDING_ZI_F1_SIGNIN = (
     "measured read-only on 2026-12-22: live body identical to the baseline, 0 "
     "NULL-hash password credentials. Move to REQUIRED_MIGRATIONS in the SAME "
     "change that records its Railway application, and not before.")
+
+
+# ZI-F3 (HIGH). Same lifecycle marker; NOT a claim that production has run it.
+_PENDING_ZI_F3_CONVERT = (
+    "PENDING DEPLOYMENT -- authored 2026-12-23 and applied only to throwaway "
+    "test databases. sp_convert_signup_lead is SECURITY DEFINER owned by "
+    "postgres and crm_app could execute it directly (O-6, 2026-12-21), which "
+    "lets a caller link any credential to the contact matched by a lead's "
+    "email. Its only caller, fn_session_create_otp, runs as postgres (dump "
+    "2026-12-23 04:00:05 UTC). This file revokes EXECUTE from PUBLIC and "
+    "crm_app and checks that no role but the owner can execute it. Move to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
 
 
 OUT_OF_BAND_SQL: Dict[str, str] = {
@@ -2542,6 +2564,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "workflow_idempotency.sql": _SCHEMA_OOB,
     "workflow_placeholders.sql": _SCHEMA_OOB,
     "workflow_revival.sql": _SCHEMA_OOB,
+    "zi_f3_convert_signup_lead_owner_only.sql": _PENDING_ZI_F3_CONVERT,
 }
 
 

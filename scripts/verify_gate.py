@@ -123,6 +123,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_release_guard_containment.py",  # containment is a startup invariant; webhooks name verifiers
     "test_zi_f1_signin_fail_closed.py",  # sign-in refuses a NULL hash (ZI-F1)
     "test_zi_f1_no_vulnerable_signin_artifact.py",  # no active SQL restores the pre-ZI-F1 sign-in (ZIF1-O01)
+    "test_zi_f3_convert_signup_lead_owner_only.py",  # only the owner may run the signup conversion (ZI-F3)
 ])
 
 
