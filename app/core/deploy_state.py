@@ -2212,6 +2212,17 @@ _PENDING_B3A_CREDENTIAL_SCOPE = (
     "in the SAME change that records its Railway application, and not before.")
 
 
+_PENDING_B3A_F01_AUTH_OWNER = (
+    "PENDING DEPLOYMENT -- authored 2026-12-23 and applied only to throwaway "
+    "test databases. In production auth_owner can log in, has no password, no "
+    "session and owns nothing, yet holds INSERT, UPDATE and DELETE on "
+    "auth_credentials and writes password_reset_tokens; auth_service can log "
+    "in and is unused (read-only probe, 2026-12-23). This file revokes "
+    "auth_owner's privileges on both tables and makes both roles NOLOGIN. "
+    "Move to REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+
 OUT_OF_BAND_SQL: Dict[str, str] = {
     "account_intelligence.sql": _SCHEMA_OOB,
     "accounting_invoice_pipeline.sql": (
@@ -2236,6 +2247,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "ar_collections_settle_88pct.sql": _CORRECTION,
     "assignable_identity.sql": _SCHEMA_OOB,
     "audit_log_immutability.sql": _SCHEMA_OOB,
+    "b3a_f01_auth_owner_retire.sql": _PENDING_B3A_F01_AUTH_OWNER,
     # E4 — the two structural guards on the membership and owner primitives
     # (one active membership per owner; one owner row per employee).
     #

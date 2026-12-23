@@ -125,6 +125,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_zi_f1_no_vulnerable_signin_artifact.py",  # no active SQL restores the pre-ZI-F1 sign-in (ZIF1-O01)
     "test_zi_f3_convert_signup_lead_owner_only.py",  # only the owner may run the signup conversion (ZI-F3)
     "test_b3a_auth_credentials_app_write_scope.py",  # crm_app writes only five credential columns (B3a)
+    "test_b3a_f01_auth_owner_retire.py",  # unused auth roles cannot log in or write credentials (B3a-F01)
 ])
 
 
