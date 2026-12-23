@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-d497c12bc90b399ef423741282b91da7a35c551d
+046a92ced47a07c891089e249d9b083aabd55921
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1049,3 +1049,10 @@ d497c12bc90b399ef423741282b91da7a35c551d
 # A direct child of 61a6bf2.
 #
 # NO SQL RUNS because of this pin advance.
+
+# 046a92c -- ZI-F3 and B3a PROMOTED. Railway executed both files on
+# 2026-12-23; the baseline now carries their two ledger rows (derived, schema
+# unchanged because both change privileges only). A direct child of d497c12.
+#
+# NO SQL RUNS because of this pin advance: production's ledger already
+# holds both rows.

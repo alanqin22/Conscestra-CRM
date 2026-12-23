@@ -298,6 +298,68 @@ REQUIRED_MIGRATIONS: List[str] = [
     #    pending markers were: its statement that only throwaway databases had
     #    run the file was true until 2026-12-23 and is kept as that record.
     "zi_f1_signin_fail_closed.sql",
+
+    # ── ZI-F3 (HIGH), the signup conversion is owner-only.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 17:25:52 UTC by the owner,
+    #    connected as postgres, through the reviewed apply tool (zif3_apply.py
+    #    sha256 5d0a2c8c...) after a read-only verify of the same day had
+    #    classified the database as the reviewed original state (the only
+    #    non-owner role able to execute sp_convert_signup_lead was crm_app).
+    #    The pre-apply backup was the 2026-12-23 04:00 UTC dump (sha256
+    #    0ac86b97...), restore-verified before the apply. The revocation and the
+    #    ledger row were committed in one transaction.
+    #
+    #    Verified afterwards on new connections: the function's ACL is
+    #    {postgres=X/postgres}, its body, owner, SECURITY DEFINER flag and
+    #    configuration are unchanged, crm_app calling it directly is refused
+    #    with 42501, and the one-time-code registration path, run as crm_app,
+    #    still reaches it. The behavioural check ran in a transaction that was
+    #    rolled back, and no test challenge remained.
+    #
+    #    Production's ledger holds the row with checksum edd3d7c29c51011b,
+    #    migrate.py's own checksum of the file, so nothing is replayed and the
+    #    file must not change by a single byte from here on.
+    #
+    #    REVERSAL HAZARD: sql/app_role.sql grants EXECUTE ON ALL FUNCTIONS IN
+    #    SCHEMA public to crm_app. Running it again re-opens this finding. After
+    #    any re-provisioning or restore, re-apply this file and run
+    #    scripts/check_definer_boundary.py.
+    "zi_f3_convert_signup_lead_owner_only.sql",
+
+    # ── B3a, crm_app's writes on auth_credentials are limited to five columns.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 17:26:39 UTC by the owner through
+    #    the reviewed apply tool (b3a_apply.py sha256 258aeb0a...), after the
+    #    ZI-F3 apply and against the same verified backup, following a read-only
+    #    verify of the same day that classified the reviewed original state
+    #    (crm_app held SELECT, INSERT, UPDATE and DELETE on all fourteen
+    #    columns). The privilege change and the ledger row were committed in
+    #    one transaction.
+    #
+    #    Verified afterwards on new connections: crm_app holds SELECT on the
+    #    table and UPDATE on access_role, account_id, contact_id, is_active and
+    #    lead_id only. As crm_app, an UPDATE of each of the nine other columns,
+    #    an INSERT and a DELETE were refused with 42501, and an UPDATE of each
+    #    of the five and a read succeeded; every statement carried WHERE false
+    #    and the transaction was rolled back. The deployed application's direct
+    #    credential writes (access_role and is_active) are within the five.
+    #
+    #    Production's ledger holds the row with checksum 22b53a1807cae947.
+    #
+    #    NOT TOUCHED, AND OPEN (B3a-F01, B3a-F02): auth_owner also holds INSERT,
+    #    UPDATE and DELETE on the table (observed 2026-12-23: LOGIN, no
+    #    password, no session), and crm_readonly can read the hash columns.
+    #
+    #    REVERSAL HAZARD: sql/app_role.sql grants SELECT, INSERT, UPDATE and
+    #    DELETE ON ALL TABLES IN SCHEMA public to crm_app. Running it again
+    #    re-opens B3a. After any re-provisioning or restore, re-apply this file
+    #    and run scripts/check_credential_write_scope.py.
+    "b3a_auth_credentials_app_write_scope.sql",
 ]
 
 
@@ -2195,7 +2257,6 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     # Out-of-band is the correct disposition — a clean database must NOT
     # replay it, because a fresh environment has no such grants and should not
     # acquire email-enabled recipients by being created.
-    "b3a_auth_credentials_app_write_scope.sql": _PENDING_B3A_CREDENTIAL_SCOPE,
     "definer_public_execute_boundary.sql": (
         _APPLIED_DEFINER_PUBLIC_EXECUTE_BOUNDARY),
     "definer_searchpath_pin.sql": (
@@ -2577,7 +2638,6 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "workflow_idempotency.sql": _SCHEMA_OOB,
     "workflow_placeholders.sql": _SCHEMA_OOB,
     "workflow_revival.sql": _SCHEMA_OOB,
-    "zi_f3_convert_signup_lead_owner_only.sql": _PENDING_ZI_F3_CONVERT,
 }
 
 
