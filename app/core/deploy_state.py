@@ -2138,6 +2138,18 @@ _PENDING_ZI_F3_CONVERT = (
     "application, and not before.")
 
 
+# B3a (Stage 1). Same lifecycle marker; NOT a claim that production has run it.
+_PENDING_B3A_CREDENTIAL_SCOPE = (
+    "PENDING DEPLOYMENT -- authored 2026-12-23 and applied only to throwaway "
+    "test databases. crm_app held INSERT, DELETE and UPDATE on all fourteen "
+    "columns of auth_credentials, which had no row-level security and no "
+    "enabled trigger (O-6, 2026-12-21). This file "
+    "leaves crm_app SELECT and UPDATE on access_role, is_active, account_id, "
+    "contact_id and lead_id only; every other credential write is made by a "
+    "SECURITY DEFINER function owned by postgres. Move to REQUIRED_MIGRATIONS "
+    "in the SAME change that records its Railway application, and not before.")
+
+
 OUT_OF_BAND_SQL: Dict[str, str] = {
     "account_intelligence.sql": _SCHEMA_OOB,
     "accounting_invoice_pipeline.sql": (
@@ -2183,6 +2195,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     # Out-of-band is the correct disposition — a clean database must NOT
     # replay it, because a fresh environment has no such grants and should not
     # acquire email-enabled recipients by being created.
+    "b3a_auth_credentials_app_write_scope.sql": _PENDING_B3A_CREDENTIAL_SCOPE,
     "definer_public_execute_boundary.sql": (
         _APPLIED_DEFINER_PUBLIC_EXECUTE_BOUNDARY),
     "definer_searchpath_pin.sql": (

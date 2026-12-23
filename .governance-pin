@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-61a6bf2e815343640ff407ae6da9e0d836476866
+d497c12bc90b399ef423741282b91da7a35c551d
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1039,5 +1039,13 @@
 # tests/test_zi_f3_convert_signup_lead_owner_only.py covers it. The ZIF1-O01
 # scan matches any letter case and rejects definitions it cannot read. A
 # direct child of 80f636e.
+#
+# NO SQL RUNS because of this pin advance.
+
+# d497c12 -- B3a. sql/b3a_auth_credentials_app_write_scope.sql (PENDING, not
+# yet applied to production) leaves crm_app SELECT on auth_credentials and
+# UPDATE on five columns only; tests/test_b3a_auth_credentials_app_write_scope.py
+# covers it, and scripts/check_credential_write_scope.py detects a re-grant.
+# A direct child of 61a6bf2.
 #
 # NO SQL RUNS because of this pin advance.
