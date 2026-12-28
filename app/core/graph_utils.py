@@ -32,10 +32,16 @@ from .config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# GPT-5 / o-series reasoning models reject any non-default temperature on the
-# Chat Completions API (only temperature=1, the default, is accepted) — so
-# for these the parameter must be omitted rather than passed as 0.1.
-_OPENAI_REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+# Only the older OpenAI chat families accept a custom temperature. The
+# reasoning families (gpt-5, gpt-6 and later, and the o-series) reject any
+# value other than the default of 1 with a 400 error.
+#
+# The test is therefore an allowlist of families KNOWN to accept the
+# parameter, not a list of families known to reject it. A model name that
+# matches no entry receives no temperature, which every model accepts. The
+# earlier list of rejecting families broke every call when OPENAI_MODEL was set
+# to a model released after the list was written (gpt-6-luna, 2026-12-27).
+_OPENAI_TEMPERATURE_PREFIXES = ("gpt-4", "gpt-3.5")
 
 # GPT-5 deliberates before it answers, and at the default effort that thinking
 # is a large share of the wall clock on the turns we actually serve: short,
@@ -54,14 +60,14 @@ _REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "minimal").strip()
 
 def _openai_chat_kwargs(model: str) -> Dict[str, Any]:
     m = (model or "").lower()
-    if m.startswith(_OPENAI_REASONING_PREFIXES):
-        # 'minimal' is a GPT-5-family value. The o-series accepts only
-        # low/medium/high and rejects 'minimal', so it must never be sent
-        # there — hence the narrower prefix test than the one above.
-        if _REASONING_EFFORT and m.startswith("gpt-5"):
-            return {"reasoning_effort": _REASONING_EFFORT}
-        return {}
-    return {"temperature": 0.1}
+    if m.startswith(_OPENAI_TEMPERATURE_PREFIXES):
+        return {"temperature": 0.1}
+    # 'minimal' is a GPT-5-family value. The o-series accepts only
+    # low/medium/high and rejects 'minimal', and support in later families is
+    # unverified, so it is sent to gpt-5 models only.
+    if _REASONING_EFFORT and m.startswith("gpt-5"):
+        return {"reasoning_effort": _REASONING_EFFORT}
+    return {}
 
 
 # ============================================================================
