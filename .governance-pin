@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-54747ec6dcb1afaf9d01abc5922aaa8a2180c0dc
+77209c23785f66978ea400b76687c1f275074fc8
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1003,5 +1003,10 @@
 # 54747ec -- adds tests/test_kb_rewrite_language.py, which checks that a
 # question which finds nothing is searched again in English. A direct child of
 # 7e9d770.
+#
+# NO SQL RUNS because of this pin advance.
+
+# 77209c2 -- adds tests/test_demo_pipeline_jobs_gate.py, which checks that the
+# demonstration pipeline jobs are off by default. A direct child of 54747ec.
 #
 # NO SQL RUNS because of this pin advance.
