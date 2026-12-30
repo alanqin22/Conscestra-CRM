@@ -132,6 +132,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_cancellation_definer_boundary.py",  # the cancellation functions are not open to everyone
     "test_f02a_backup_principal.py",       # the audit login reads no password verifier (F02-A)
     "test_cancellation_independent_proof.py",  # crm_app cannot supply the proof behind a cancellation (S1-R18)
+    "test_sealed_invoice_amounts.py",      # an issued invoice keeps every amount it stated
     "test_dsar_export_completeness.py",    # a certified export is complete and about one person
     "test_identity_exception.py",          # the Stage 1 identity exception ends by itself, with reminders
     "test_escalation_notice.py",           # an urgent escalation reaches the executives

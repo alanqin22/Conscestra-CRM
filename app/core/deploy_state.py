@@ -2300,6 +2300,15 @@ _PENDING_CANCELLATION_INDEPENDENT_PROOF = (
     "is not in the backup. Move it to REQUIRED_MIGRATIONS in the SAME change "
     "that records its Railway application, and not before.")
 
+_PENDING_SEALED_INVOICE_AMOUNTS = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and applied only to throwaway "
+    "databases, one of them a restore of the 2026-12-30 production dump. The "
+    "seal of a3_invoice_economic_integrity.sql covers the subtotal and the "
+    "order of an issued invoice; this file covers the remaining amounts and "
+    "the currency. Runs after a3_invoice_economic_integrity.sql. Changes no "
+    "row. Move it to REQUIRED_MIGRATIONS in the SAME change that records its "
+    "Railway application, and not before.")
+
 _PENDING_F02A_BACKUP_SCOPE = (
     "PENDING DEPLOYMENT -- authored 2026-12-30 and rehearsed only on throwaway "
     "databases, one of them a restore of the 2026-12-30 production dump. In "
@@ -2502,6 +2511,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "cancellation_reversal.sql": _APPLIED_LOCAL_CANCELLATION_REVERSAL,
     "cancellation_independent_proof.sql": (
         _PENDING_CANCELLATION_INDEPENDENT_PROOF),
+    "sealed_invoice_amounts.sql": _PENDING_SEALED_INVOICE_AMOUNTS,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,
