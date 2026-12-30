@@ -718,7 +718,12 @@ def main(argv: Optional[list] = None) -> int:
               # columns. sql/app_role.sql restores full writes, so this catches
               # a re-provisioning. Exit 2 (could not run) is a failure, as above.
               ("credential write scope",
-               "scripts.check_credential_write_scope", ())]
+               "scripts.check_credential_write_scope", ()),
+              # B3b: crm_app may tighten governance policy, never loosen it, and
+              # may not manufacture an approval. sql/app_role.sql restores writes
+              # on the owner-only tables, so this catches a re-provisioning too.
+              ("approval integrity boundary",
+               "scripts.check_approval_integrity", ())]
 
     failures = list(early_fail)
     for name, module, args in stages:

@@ -30,7 +30,7 @@ import secrets
 import time
 import uuid as _uuid_mod
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -413,6 +413,20 @@ def record_preauthorized(action_type: str, performed_by: str, policy: str,
     except Exception as exc:                              # noqa: BLE001
         logger.error(f"[governance] could not ledger pre-authorized "
                      f"{action_type}: {exc}")
+        # The action has already happened, so a lost record is an audit gap that
+        # somebody must own. The database refuses the record when the policy named
+        # here is no longer in force (sql/b3b_approval_integrity_boundary.sql).
+        from app.core import governance_alerts
+        governance_alerts.open_alert(
+            "verification_failed",
+            f"{action_type} was carried out but its approval record was refused",
+            severity="high", source=performed_by,
+            affected_type=entity_type, affected_id=entity_id,
+            detail={"action_type": action_type, "policy": policy,
+                    "performed_at": str(performed_at) if performed_at else None,
+                    "params": params or {}, "result": result or {},
+                    "error": str(exc).splitlines()[0][:300]},
+            dedupe_key=(f"unrecorded:{action_type}:{entity_id}" if entity_id else None))
         return None
 
 
@@ -1725,24 +1739,27 @@ def history(limit: int = 30) -> List[Dict[str, Any]]:
         conn.close()
 
 
-def _set(approval_uuid: str, status: str, decided_by: Optional[str] = None,
-         reason: Optional[str] = None, result: Optional[Dict] = None) -> None:
+def _record_undone(approval_uuid: str, undo_record: Dict[str, Any]) -> bool:
+    """Move executed → undone, adding the undo record to `result`.
+
+    Who reversed the action, when and why go inside the undo record. The
+    decision columns keep naming the person who approved the execution: a
+    reversal is a second act, and writing its actor over the first one would
+    destroy the evidence of who authorised what was reversed. (The database
+    refuses it as well, for a decided row.)"""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """UPDATE action_approvals
-                   SET status=%(s)s,
-                       decided_by=COALESCE(%(by)s, decided_by),
-                       decided_at=CASE WHEN %(by)s IS NOT NULL THEN now() ELSE decided_at END,
-                       decision_reason=COALESCE(%(r)s, decision_reason),
-                       result=COALESCE(%(res)s::jsonb, result),
-                       executed_at=CASE WHEN %(s)s IN ('executed','failed') THEN now() ELSE executed_at END
-                   WHERE approval_uuid=%(id)s::uuid""",
-                {"s": status, "by": decided_by, "r": reason,
-                 "res": json.dumps(result) if result is not None else None,
-                 "id": approval_uuid})
+                      SET status='undone',
+                          result=COALESCE(result, '{}'::jsonb)
+                                 || jsonb_build_object('undo', %(u)s::jsonb)
+                    WHERE approval_uuid=%(id)s::uuid AND status='executed'""",
+                {"u": json.dumps(undo_record, default=str), "id": approval_uuid})
+            n = cur.rowcount
         conn.commit()
+        return n == 1
     finally:
         conn.close()
 
@@ -2060,6 +2077,27 @@ def _claim_execution(approval_uuid: str, decided_by: str, reason: Optional[str],
         conn.close()
 
 
+# Refusals the database makes at the claim (sql/b3b_approval_integrity_boundary.sql).
+# They are governance answers, not faults, so approve() reports them as such.
+_CLAIM_REFUSALS = {
+    "ck_b3b_owner_release_required": (
+        "owner_release",
+        "this action also needs a release by the database owner. It is still "
+        "pending; approve it again once the owner has released it."),
+    "ck_b3b_action_is_owner_run": (
+        "owner_run",
+        "this change is made directly by the database owner and cannot be "
+        "executed from an approval. Nothing has changed; reject this request "
+        "once the owner has dealt with it."),
+}
+
+
+def _claim_refusal(exc: Exception) -> Optional[Tuple[str, str]]:
+    """(refusal code, message) when `exc` is one of those refusals, else None."""
+    name = getattr(getattr(exc, "diag", None), "constraint_name", None)
+    return _CLAIM_REFUSALS.get(name or "")
+
+
 def _finish_execution(approval_uuid: str, token: str, status: str,
                       result: Dict[str, Any], verification: Dict[str, Any]) -> bool:
     conn = get_connection()
@@ -2289,8 +2327,18 @@ async def approve(approval_uuid: str, decided_by: str = "human",
         return {"ok": False, "refused": "authority", "error": auth["reason"],
                 "status": ap["status"], "approval_uuid": approval_uuid}
     token = str(_uuid_mod.uuid4())
-    if not _claim_execution(approval_uuid, decided_by, reason, token, via,
-                            auth["role"], actor):
+    try:
+        claimed = _claim_execution(approval_uuid, decided_by, reason, token, via,
+                                   auth["role"], actor)
+    except Exception as exc:                                       # noqa: BLE001
+        refusal = _claim_refusal(exc)
+        if refusal is None:
+            raise
+        logger.warning(f"[governance] approve {approval_uuid[:8]} "
+                       f"({ap['action_type']}) not executed: {refusal[0]}")
+        return {"ok": False, "refused": refusal[0], "error": refusal[1],
+                "status": ap["status"], "approval_uuid": approval_uuid}
+    if not claimed:
         cur_status = (_row(approval_uuid) or {}).get("status")
         return {"ok": False, "error": f"not pending (status={cur_status}) — already "
                                       f"decided by someone else", "status": cur_status}
@@ -2986,11 +3034,21 @@ async def undo(approval_uuid: str, decided_by: str = "human",
         res = await asyncio.to_thread(handler, ap)
     except Exception as exc:
         return {"ok": False, "error": f"undo handler failed: {exc}"}
+    recorded = False
     if res.get("ok"):
-        _set(approval_uuid, "undone", decided_by,
-             reason or "undone via governance",
-             result={**(ap.get("result") or {}), "undo": res})
-    return {"ok": bool(res.get("ok")), "status": "undone" if res.get("ok") else ap["status"],
+        record = {**res, "undone_by": decided_by, "undone_at": _now_iso(),
+                  "undo_reason": reason or "undone via governance"}
+        try:
+            recorded = _record_undone(approval_uuid, record)
+        except Exception as exc:                                   # noqa: BLE001
+            logger.error(f"[governance] {approval_uuid[:8]} was reversed but the "
+                         f"record could not be updated: {exc}")
+        if not recorded:
+            # The reversal happened. Saying "failed" would invite a second one.
+            return {"ok": True, "status": ap["status"], "approval_uuid": approval_uuid,
+                    "undo": res, "warning": "the action was reversed, but the approval "
+                                            "record still reads 'executed'"}
+    return {"ok": bool(res.get("ok")), "status": "undone" if recorded else ap["status"],
             "approval_uuid": approval_uuid, "undo": res}
 
 
@@ -3419,7 +3477,11 @@ def governance_policy_delete(request: Request, key: str):
     from app.core import governance_policy as gp
     ex = gp.bound_authority(request)
     before = policy_value(key)
-    after = _KNOWN_POLICIES.get(key, {}).get("default")
+    spec = _KNOWN_POLICIES.get(key)
+    if not spec:
+        return {"ok": False, "error": f"unknown policy '{key}' — known: "
+                                      f"{sorted(_KNOWN_POLICIES)}"}
+    after = spec["default"]()        # the default's VALUE; it is stored as a callable
     widening = gp.classify_tunable_change(key, before, after)
     if widening:
         aid = propose("policy.widen", "governance_policies",
@@ -3781,6 +3843,12 @@ async def governance_decide_submit(request: Request):
         res = await approve(g, decided_by=ex["email"], via="email-link",
                             actor=ex["email"])
         ok = res.get("ok")
+        if res.get("refused"):
+            # Nothing was approved, so the page must not say that it was.
+            return HTMLResponse(_DECIDE_PAGE.format(
+                title="Not approved",
+                body=f"<b>{_esc(ap['action_type'])}</b> was not approved: "
+                     f"{_esc(str(res.get('error') or res['refused']))}"))
         return HTMLResponse(_DECIDE_PAGE.format(
             title="Approved &#10003;" if ok else "Approved — execution failed",
             body=(f"<b>{_esc(ap['action_type'])}</b> was approved by "

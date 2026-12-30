@@ -2264,6 +2264,20 @@ _PENDING_B3A_F01_AUTH_OWNER = (
     "application, and not before.")
 
 
+_PENDING_B3B_APPROVAL_INTEGRITY = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and applied only to throwaway "
+    "test databases. In production crm_app holds SELECT, INSERT, UPDATE and "
+    "DELETE on action_approvals and both policy tables (read-only inventory, "
+    "2026-12-27), so it can record an approval nobody gave and loosen the "
+    "policy that would have required one. This file lets the application "
+    "tighten a policy and never loosen it, runs approvals through a fixed "
+    "state machine, and requires an owner release for high-risk action types. "
+    "Requires financial_approval_insert_boundary.sql, applied first. "
+    "scripts/check_approval_integrity.py verifies it. Move to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+
 OUT_OF_BAND_SQL: Dict[str, str] = {
     "account_intelligence.sql": _SCHEMA_OOB,
     "accounting_invoice_pipeline.sql": (
@@ -2288,6 +2302,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "ar_collections_settle_88pct.sql": _CORRECTION,
     "assignable_identity.sql": _SCHEMA_OOB,
     "audit_log_immutability.sql": _SCHEMA_OOB,
+    "b3b_approval_integrity_boundary.sql": _PENDING_B3B_APPROVAL_INTEGRITY,
     # E4 — the two structural guards on the membership and owner primitives
     # (one active membership per owner; one owner row per employee).
     #

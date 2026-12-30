@@ -657,13 +657,38 @@ def classify_policy_change(action_type: str,
                            f"longer before a breach is declared")
         except (TypeError, ValueError):
             pass
-    if "sample_rate" in changes and cur.get("sample_rate") is not None:
+    if "sample_rate" in changes and changes["sample_rate"] != cur.get("sample_rate"):
+        old_r, new_r = cur.get("sample_rate"), changes["sample_rate"]
         try:
-            if float(changes["sample_rate"]) < float(cur["sample_rate"]):
-                out.append(f"sample_rate {cur['sample_rate']} -> "
-                           f"{changes['sample_rate']}: less is reviewed")
+            less = old_r is None or new_r is None or float(new_r) < float(old_r)
         except (TypeError, ValueError):
-            pass
+            less = True
+        if less:
+            out.append(f"sample_rate {old_r} -> {new_r}: less is reviewed, or how "
+                       f"much is reviewed is no longer comparable")
+    # The database applies the same list (b3b_approval_integrity_boundary.sql)
+    # and refuses whatever this misses, so an omission here costs the caller a
+    # refusal instead of a proposal; it cannot loosen anything.
+    for k in ("approver_role", "escalation_role"):
+        if k in changes:
+            new = str(changes[k]).upper()
+            if new != cur.get(k) and new != ESCALATION_ROLE:
+                out.append(f"{k} {cur.get(k)} -> {new}: another authority decides")
+    if "policy_owner" in changes and changes["policy_owner"] is not None             and changes["policy_owner"] != cur.get("policy_owner"):
+        out.append("policy_owner changed: another name stands behind the policy")
+    if "reversible" in changes and bool(changes["reversible"])             and not bool(cur.get("reversible")):
+        out.append("reversible -> true: the action is described as safer than declared")
+    if "action_class" in changes and changes["action_class"] != cur.get("action_class")             and changes["action_class"] != "financial":
+        out.append(f"action_class {cur.get('action_class')} -> "
+                   f"{changes['action_class']}: class-based controls may stop applying")
+    if "daily_proposal_cap" in changes and cur.get("daily_proposal_cap") is not None:
+        old_c, new_c = cur["daily_proposal_cap"], changes["daily_proposal_cap"]
+        try:
+            more = new_c is None or int(new_c) > int(old_c)
+        except (TypeError, ValueError):
+            more = True
+        if more:
+            out.append(f"daily_proposal_cap {old_c} -> {new_c}: more proposals a day")
     if "delegation_allowed" in changes and bool(changes["delegation_allowed"])             and not bool(cur.get("delegation_allowed")):
         out.append("delegation_allowed false -> true: the decision may move desk")
     if "status" in changes and str(changes["status"]) != "active"             and str(cur.get("status")) == "active":
@@ -693,6 +718,11 @@ def classify_tunable_change(key: str, old_value: Any,
         old_f, new_f = float(old_value), float(new_value)
     except (TypeError, ValueError):
         return []
+    # 0 switches the money floor OFF, so for this key it is the loosest value
+    # there is, not the strictest.
+    if key == "gov.hitl_amount":
+        old_f = old_f if old_f > 0 else float("inf")
+        new_f = new_f if new_f > 0 else float("inf")
     if (d > 0 and new_f > old_f) or (d < 0 and new_f < old_f):
         return [f"{key} {old_f:g} -> {new_f:g}: weakens the control"]
     return []

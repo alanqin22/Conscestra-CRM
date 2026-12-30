@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-28fe7eeb99c4d232b355d91b1e36bede855af4b8
+95bd4d8ca0240b28e5249f8173ddf9f0d0321052
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1065,3 +1065,7 @@
 #
 # NO SQL RUNS because of this pin advance: production's ledger already
 # holds the row.
+
+# 95bd4d8 -- sql/b3b_approval_integrity_boundary.sql and its control test. The file
+# is classified out_of_band, PENDING DEPLOYMENT: production has not run it, so
+# it stays out of REQUIRED_MIGRATIONS until it has.
