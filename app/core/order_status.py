@@ -18,7 +18,7 @@ is imported, not restated:
     which are too late                voice_support.TOO_LATE_STATUSES
     what the return policy says       the knowledge base article
     what the customer is emailed      order_notifications.notify('order.cancelled')
-    how the action is ledgered        governance.record_preauthorized
+    how the action is ledgered        governance.claim_policy_execution
     who is told                       voice_support._notify_employee_of_cancellation
 
 A second copy of any of those would be a second policy, and the weaker of the
@@ -595,17 +595,19 @@ def perform_cancellation(order_id: str, *, verified_via: str,
                          reason_detail: Optional[str] = None,
                          verification_id: Optional[str] = None,
                          verification_channel: str = "web") -> Dict[str, Any]:
-    """Cancel, ledger, email, tell a human. In that order, for that reason.
+    """Claim, cancel, close the claim, email, tell a human. In that order.
 
-    Every step after the first is reached ONLY because the guarded UPDATE
+    Every step after the second is reached ONLY because the guarded UPDATE
     returned a row. Nothing here re-checks the status in Python: the predicate
     lives inside cancel_order_sp's WHERE clause, evaluated by Postgres under a
     row lock, so an order that ships between this request and the write is
     simply not cancelled and the customer is told so.
 
     Ordering is load-bearing:
+      0. the claim        -- the standing policy must permit the cancellation
+                             and the execution must be on record, or nothing runs
       1. the write        -- nothing may be said before this returns a row
-      2. the ledger       -- pre-authorized, terminal, never blocks the customer
+      2. the claim closed -- with what happened, whichever way it went
       3. the email        -- state read back from the provider, not asserted
       4. the human        -- told whatever happened to the email
       5. the escalation   -- only when the email did not reach 'accepted'
@@ -613,6 +615,37 @@ def perform_cancellation(order_id: str, *, verified_via: str,
     from app.core import escalation, governance, voice_support
 
     label = reason_label(reason, reason_detail)
+
+    claim = governance.claim_policy_execution(
+        "order.cancel", actor, WEB_CANCEL_POLICY,
+        {"order_id": str(order_id),
+         "verified_via": verified_via,
+         "verification_id": str(verification_id) if verification_id else None,
+         "channel": actor,
+         # Both the code and the rendered label. The code is what a report
+         # groups by; the label is what a human reading one row needs, and
+         # it must not depend on a dict that may have changed since.
+         "reason": reason,
+         "reason_detail": reason_detail,
+         "reason_label": label},
+        entity_type="order", entity_id=str(order_id))
+    if claim is None:
+        # The customer verified and asked; the platform may not act. A person
+        # takes it from here, and the order is untouched.
+        try:
+            escalation.open(
+                "order_cancel_not_authorised", actor,
+                summary="A verified customer asked to cancel; the platform may not "
+                        "do it automatically",
+                priority="high",
+                metadata={"internal_reason": "the standing policy did not authorise this "
+                                             "cancellation, or it could not be recorded",
+                          "order_id": str(order_id), "reason_label": label,
+                          "flow": "order.cancel", "channel": actor})
+        except Exception as exc:                          # noqa: BLE001
+            logger.error("[order_status] escalation failed: %s", exc)
+        return {"ok": False, "error": "not_cancelled", "prior_status": None,
+                "detail": "not authorised"}
 
     result = voice_support.cancel_order_sp({
         "order_id": order_id,
@@ -651,6 +684,9 @@ def perform_cancellation(order_id: str, *, verified_via: str,
         reason = result.get("reason") or result.get("error") or "unknown"
         logger.warning("[order_status] guarded UPDATE affected no rows: %s",
                        reason)
+        governance.finish_policy_execution(
+            claim, "order.cancel",
+            {"error": reason, "prior_status": result.get("prior_status")}, ok=False)
         try:
             escalation.open(
                 "order_cancel_race", actor,
@@ -666,31 +702,12 @@ def perform_cancellation(order_id: str, *, verified_via: str,
                 "prior_status": result.get("prior_status"),
                 "detail": reason}
 
-    # ---- the audit ledger. Pre-authorized: the POLICY decided this, not a
-    #      human, and record_preauthorized is explicit about that so no row ever
-    #      claims someone approved it.
-    approval_uuid = None
-    try:
-        approval_uuid = governance.record_preauthorized(
-            "order.cancel", actor, WEB_CANCEL_POLICY,
-            {"order_id": result["order_id"],
-             "order_number": result["order_number"],
-             "prior_status": result.get("prior_status"),
-             "verified_via": verified_via,
-             "channel": actor,
-             # Both the code and the rendered label. The code is what a report
-             # groups by; the label is what a human reading one row needs, and
-             # it must not depend on a dict that may have changed since.
-             "reason": reason,
-             "reason_detail": reason_detail,
-             "reason_label": label},
-            {"ok": True, "order_number": result["order_number"],
-             "cancelled_at": str(result.get("cancelled_at")),
-             "prior_status": result.get("prior_status")},
-            entity_type="order", entity_id=result["order_id"],
-            performed_at=result.get("cancelled_at"))
-    except Exception as exc:                              # noqa: BLE001
-        logger.error("[order_status] cancellation ledger write failed: %s", exc)
+    approval_uuid = claim["approval_uuid"]
+    governance.finish_policy_execution(
+        claim, "order.cancel",
+        {"order_number": result["order_number"],
+         "cancelled_at": str(result.get("cancelled_at")),
+         "prior_status": result.get("prior_status")}, ok=True)
 
     # ---- the confirmation email. voice_support._send_cancellation_email is
     #      reused rather than reimplemented because of what it does on failure:
@@ -706,7 +723,7 @@ def perform_cancellation(order_id: str, *, verified_via: str,
         ctx = _order_people(result["order_id"])
         voice_support._notify_employee_of_cancellation(
             ctx, result, verified_via, email_state, email_detail,
-            approval_uuid or "", "", channel=actor, reason_label=label)
+            approval_uuid, "", channel=actor, reason_label=label)
     except Exception as exc:                              # noqa: BLE001
         logger.warning("[order_status] employee notification skipped: %s", exc)
 

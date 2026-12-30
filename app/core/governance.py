@@ -30,7 +30,7 @@ import secrets
 import time
 import uuid as _uuid_mod
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -329,106 +329,19 @@ def propose(action_type: str, proposed_by: str, params: Dict[str, Any],
         conn.close()
 
 
-def record_preauthorized(action_type: str, performed_by: str, policy: str,
-                         params: Dict[str, Any], result: Dict[str, Any],
-                         entity_type: Optional[str] = None,
-                         entity_id: Optional[str] = None,
-                         performed_at: Optional[Any] = None) -> Optional[str]:
-    """Ledger an action that ALREADY HAPPENED under a standing policy.
-
-    WHY THIS IS NOT propose()+approve(). A pending row that a confidence score
-    rubber-stamps is governance theatre: the queue shows an item nobody will
-    action, and the audit row then claims a human decided when none did. This
-    writes the row directly in the terminal 'executed' state, with
-    decided_by='policy:<name>', so:
-
-        • it never appears in pending() — the human queue stays a list of things
-          a human must actually do (every existing consumer of action_approvals
-          filters status='pending', so nothing else miscounts either);
-        • no record ever asserts a human authorised it;
-        • undo() still works — it requires an 'executed' row plus a registered
-          handler, which is the whole reason this lives in action_approvals
-          rather than a separate log table.
-
-    The authority is the POLICY, decided once by a human at design time and
-    enforced by a deterministic gate (for order.cancel: an OTP round-trip plus a
-    status predicate inside the UPDATE itself). This function only records what
-    that gate already permitted — it decides nothing.
-
-    Best-effort by construction: returns None on failure. A ledger write must
-    never roll back the customer-visible action it describes.
-    """
-    try:
-        # The standing policy's declared owner is the accountable human for an
-        # automatic action (activation §10/§16): technical decider = the policy,
-        # accountable owner = the executive who owns that policy. Best-effort —
-        # a ledger write must never fail because the policy row is missing.
-        _owner_id = _owner_label = None
-        _mode = _pver = None
-        try:
-            from app.core import governance_policy as gp
-            _pol = gp.policy_for(action_type)
-            _mode, _pver = _pol.get("decision_mode"), _pol.get("policy_version")
-            _o = gp.resolve_accountable_owner(_pol.get("policy_owner")
-                                              if (_pol.get("policy_owner") or "").upper()
-                                              in gp.AUTHORITY_ROLES
-                                              else _pol.get("approver_role"))
-            _owner_id, _owner_label = _o["owner_id"], _o.get("label")
-        except Exception as exc:                              # noqa: BLE001
-            logger.debug(f"[governance] preauthorized owner not resolved: {exc}")
-        conn = get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO action_approvals
-                         (action_type, proposed_by, entity_type, entity_id,
-                          params, confidence, status, decided_by, decided_at,
-                          decision_reason, result, executed_at, expires_at,
-                          accountable_owner_id, accountable_owner, decision_mode,
-                          policy_version, decided_via)
-                       VALUES (%(at)s,%(by)s,%(et)s,%(eid)s,%(p)s::jsonb,1.0,
-                               'executed', %(db)s, COALESCE(%(ts)s, now()),
-                               %(why)s, %(r)s::jsonb, COALESCE(%(ts)s, now()),
-                               NULL, %(oid)s::uuid, %(olabel)s, %(mode)s, %(pver)s,
-                               'policy')
-                       RETURNING approval_uuid""",
-                    {"at": action_type, "by": performed_by,
-                     "et": entity_type,
-                     "eid": str(entity_id) if entity_id else None,
-                     "p": json.dumps(params or {}),
-                     "db": f"policy:{policy}",
-                     "ts": performed_at,
-                     "why": f"pre-authorized by standing policy '{policy}' — "
-                            f"executed before this record was written",
-                     "r": json.dumps(result or {}),
-                     "oid": _owner_id, "olabel": _owner_label,
-                     "mode": _mode, "pver": _pver})
-                aid = str(cur.fetchone()[0])
-            conn.commit()
-        finally:
-            conn.close()
-        logger.info(f"[governance] ledgered pre-authorized {action_type} "
-                    f"under policy:{policy} → {aid[:8]}")
-        return aid
-    except Exception as exc:                              # noqa: BLE001
-        logger.error(f"[governance] could not ledger pre-authorized "
-                     f"{action_type}: {exc}")
-        return None
-
-
 # ============================================================================
 # Policy execution — the same durable contract approve() uses (G-2a)
 # ============================================================================
 #
-# WHY THESE EXIST. `record_preauthorized` above writes a TERMINAL row AFTER the
-# side effect, best-effort, returning None on failure. Measured 2026-09-24:
-# 1,821 of 1,977 local approvals took that path, carrying zero execution tokens
-# and zero verification records, against 156 on the approve() path.
+# WHY THESE EXIST. The policy path used to write a TERMINAL row AFTER the side
+# effect, best-effort. Measured 2026-09-24: 1,821 of 1,977 local approvals took that
+# path, carrying zero execution tokens and zero verification records, against 156 on
+# the approve() path. A refused record then left the external action DONE and the
+# record ABSENT, so authority was never established before acting.
 #
-# The failure that makes it untenable is not hypothetical. With the financial
-# INSERT boundary in place, a refused record on that path leaves the external
-# action DONE, the record ABSENT, and the dispatch reporting ok=True — strictly
-# less evidence than the ungoverned row it replaced.
+# That function (`record_preauthorized`) is gone, and the database refuses a row
+# that is born 'executed'. Every policy execution, including a customer's own
+# cancellation, claims here first.
 #
 # WHAT THESE DO NOT DO. They invent nothing. `approve()` already establishes
 # durable authority before acting: an atomic claim into 'executing' carrying an
@@ -454,10 +367,12 @@ def claim_policy_execution(action_type: str, performed_by: str, policy: str,
     Returns {'approval_uuid', 'token'} when the claim is durably committed, and
     **None when it is not — in which case the caller MUST NOT execute.**
 
-    That return contract is the whole point, and it is the opposite of
-    `record_preauthorized`'s. This function is called before the side effect,
-    so returning None costs a refused action; returning None from the other one
-    costs a lost record for an action that already happened.
+    That return contract is the whole point. This function is called before the
+    side effect, so returning None costs a refused action, where recording
+    afterwards would cost a lost record for an action that already happened.
+
+    The policy and the execution mode are judged here as well as by the database,
+    so a caller that did not ask first is still refused.
 
     WHY status='executing' AND NOT A NEW STATE. `sla_sweep` recovers rows left
     in 'executing' past the lease, marking them failed and alerting that the
@@ -486,6 +401,11 @@ def claim_policy_execution(action_type: str, performed_by: str, policy: str,
         try:
             from app.core import governance_policy as gp
             pol = gp.policy_for(action_type)
+            permitted, why = gp.may_auto_execute(action_type, pol)
+            if not permitted:
+                logger.error(f"[governance] REFUSED to claim {action_type} under "
+                             f"policy:{policy} — not executing: {why}")
+                return None
             mode, pver = pol.get("decision_mode"), pol.get("policy_version")
             role = (pol.get("policy_owner")
                     if (pol.get("policy_owner") or "").upper() in gp.AUTHORITY_ROLES
@@ -1676,7 +1596,7 @@ def pending(authority: Optional[str] = None) -> List[Dict[str, Any]]:
                 # 'What you are approving' — same rows the email/notification use.
                 d["summary"] = [{"label": k, "value": v} for k, v in
                                 _summary_rows(d.get("action_type"), d.get("params"))]
-                d["reversible"] = d.get("action_type") in _UNDO
+                d["reversible"] = False          # see undo()
                 out.append(d)
             return out
     finally:
@@ -1721,28 +1641,6 @@ def history(limit: int = 30) -> List[Dict[str, Any]]:
                         d[k] = d[k].isoformat() if d[k] else None
                 out.append(d)
             return out
-    finally:
-        conn.close()
-
-
-def _set(approval_uuid: str, status: str, decided_by: Optional[str] = None,
-         reason: Optional[str] = None, result: Optional[Dict] = None) -> None:
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """UPDATE action_approvals
-                   SET status=%(s)s,
-                       decided_by=COALESCE(%(by)s, decided_by),
-                       decided_at=CASE WHEN %(by)s IS NOT NULL THEN now() ELSE decided_at END,
-                       decision_reason=COALESCE(%(r)s, decision_reason),
-                       result=COALESCE(%(res)s::jsonb, result),
-                       executed_at=CASE WHEN %(s)s IN ('executed','failed') THEN now() ELSE executed_at END
-                   WHERE approval_uuid=%(id)s::uuid""",
-                {"s": status, "by": decided_by, "r": reason,
-                 "res": json.dumps(result) if result is not None else None,
-                 "id": approval_uuid})
-        conn.commit()
     finally:
         conn.close()
 
@@ -2060,6 +1958,27 @@ def _claim_execution(approval_uuid: str, decided_by: str, reason: Optional[str],
         conn.close()
 
 
+# Refusals the database makes at the claim (sql/b3b_approval_integrity_boundary.sql).
+# They are governance answers, not faults, so approve() reports them as such.
+_CLAIM_REFUSALS = {
+    "ck_b3b_owner_release_required": (
+        "owner_release",
+        "this action also needs a release by the database owner. It is still "
+        "pending; approve it again once the owner has released it."),
+    "ck_b3b_action_is_owner_run": (
+        "owner_run",
+        "this action is not executed from an approval: it is either switched off "
+        "or made directly by the database owner. Nothing has changed; reject "
+        "this request once the owner has dealt with it."),
+}
+
+
+def _claim_refusal(exc: Exception) -> Optional[Tuple[str, str]]:
+    """(refusal code, message) when `exc` is one of those refusals, else None."""
+    name = getattr(getattr(exc, "diag", None), "constraint_name", None)
+    return _CLAIM_REFUSALS.get(name or "")
+
+
 def _finish_execution(approval_uuid: str, token: str, status: str,
                       result: Dict[str, Any], verification: Dict[str, Any]) -> bool:
     conn = get_connection()
@@ -2288,9 +2207,27 @@ async def approve(approval_uuid: str, decided_by: str = "human",
                        f"'{decided_by}' via {via}: {auth['reason']}")
         return {"ok": False, "refused": "authority", "error": auth["reason"],
                 "status": ap["status"], "approval_uuid": approval_uuid}
+    from app.core import governance_policy as gp
+    mode, installed = gp.execution_mode(ap["action_type"])
+    if mode != gp.EXECUTIVE and not installed:
+        # No database guard yet, so no release can exist for this type.
+        code, text = _CLAIM_REFUSALS["ck_b3b_action_is_owner_run" if mode == gp.BLOCKED
+                                     else "ck_b3b_owner_release_required"]
+        return {"ok": False, "refused": code, "error": text,
+                "status": ap["status"], "approval_uuid": approval_uuid}
     token = str(_uuid_mod.uuid4())
-    if not _claim_execution(approval_uuid, decided_by, reason, token, via,
-                            auth["role"], actor):
+    try:
+        claimed = _claim_execution(approval_uuid, decided_by, reason, token, via,
+                                   auth["role"], actor)
+    except Exception as exc:                                       # noqa: BLE001
+        refusal = _claim_refusal(exc)
+        if refusal is None:
+            raise
+        logger.warning(f"[governance] approve {approval_uuid[:8]} "
+                       f"({ap['action_type']}) not executed: {refusal[0]}")
+        return {"ok": False, "refused": refusal[0], "error": refusal[1],
+                "status": ap["status"], "approval_uuid": approval_uuid}
+    if not claimed:
         cur_status = (_row(approval_uuid) or {}).get("status")
         return {"ok": False, "error": f"not pending (status={cur_status}) — already "
                                       f"decided by someone else", "status": cur_status}
@@ -2964,34 +2901,22 @@ _UNDO = {
 
 async def undo(approval_uuid: str, decided_by: str = "human",
                reason: Optional[str] = None) -> Dict[str, Any]:
-    """Reverse an executed action within GOV_UNDO_WINDOW_HOURS. Status becomes
-    'undone'; the undo outcome is merged into the audit row's result."""
+    """Undo is not available in this release. Nothing is reversed or written.
+
+    It never completed: a type fault stopped it before any handler ran, and the
+    status it would have written is not one the table accepts. The handlers in
+    _UNDO are kept for the release that qualifies them. Until then the refusal is
+    stated here, and the approval record keeps what was executed."""
     ap = _row(approval_uuid)
     if not ap:
         return {"ok": False, "error": "not found"}
-    if ap["status"] != "executed":
-        return {"ok": False, "error": f"only executed actions can be undone "
-                                      f"(status={ap['status']})"}
-    handler = _UNDO.get(ap["action_type"])
-    if not handler:
-        return {"ok": False, "error": f"'{ap['action_type']}' is not reversible "
-                f"(no undo handler; e.g. sent email cannot be unsent)"}
-    executed_at = ap.get("executed_at")
-    if executed_at is not None:
-        from datetime import datetime, timezone, timedelta
-        if datetime.now(timezone.utc) - executed_at > timedelta(hours=UNDO_WINDOW_HOURS):
-            return {"ok": False, "error": f"undo window closed "
-                    f"({UNDO_WINDOW_HOURS}h after execution)"}
-    try:
-        res = await asyncio.to_thread(handler, ap)
-    except Exception as exc:
-        return {"ok": False, "error": f"undo handler failed: {exc}"}
-    if res.get("ok"):
-        _set(approval_uuid, "undone", decided_by,
-             reason or "undone via governance",
-             result={**(ap.get("result") or {}), "undo": res})
-    return {"ok": bool(res.get("ok")), "status": "undone" if res.get("ok") else ap["status"],
-            "approval_uuid": approval_uuid, "undo": res}
+    logger.info(f"[governance] undo {approval_uuid[:8]} ({ap['action_type']}) asked "
+                f"for by {decided_by}: not available")
+    return {"ok": False, "refused": "undo_unavailable", "status": ap["status"],
+            "approval_uuid": approval_uuid,
+            "error": "Undo is not available in this release. Nothing was reversed and the "
+                     "record of the original action is unchanged. If the action has to be "
+                     "corrected, make the correction as a new change."}
 
 
 # ============================================================================
@@ -3419,7 +3344,11 @@ def governance_policy_delete(request: Request, key: str):
     from app.core import governance_policy as gp
     ex = gp.bound_authority(request)
     before = policy_value(key)
-    after = _KNOWN_POLICIES.get(key, {}).get("default")
+    spec = _KNOWN_POLICIES.get(key)
+    if not spec:
+        return {"ok": False, "error": f"unknown policy '{key}' — known: "
+                                      f"{sorted(_KNOWN_POLICIES)}"}
+    after = spec["default"]()        # the default's VALUE; it is stored as a callable
     widening = gp.classify_tunable_change(key, before, after)
     if widening:
         aid = propose("policy.widen", "governance_policies",
@@ -3617,8 +3546,7 @@ def governance_reject(request: Request, approval_uuid: str,
 @router.post("/governance/undo/{approval_uuid}")
 async def governance_undo(request: Request, approval_uuid: str,
                           body: _Decision = _Decision()):
-    """Reverse an executed action (within GOV_UNDO_WINDOW_HOURS, if its
-    action_type has an undo handler).
+    """Reports that Undo is not available in this release; see undo().
 
     BOUND (N-02). Reversing a decision an executive made is at least as
     consequential as making one, and this took `decided_by` from the request
@@ -3781,6 +3709,12 @@ async def governance_decide_submit(request: Request):
         res = await approve(g, decided_by=ex["email"], via="email-link",
                             actor=ex["email"])
         ok = res.get("ok")
+        if res.get("refused"):
+            # Nothing was approved, so the page must not say that it was.
+            return HTMLResponse(_DECIDE_PAGE.format(
+                title="Not approved",
+                body=f"<b>{_esc(ap['action_type'])}</b> was not approved: "
+                     f"{_esc(str(res.get('error') or res['refused']))}"))
         return HTMLResponse(_DECIDE_PAGE.format(
             title="Approved &#10003;" if ok else "Approved — execution failed",
             body=(f"<b>{_esc(ap['action_type'])}</b> was approved by "

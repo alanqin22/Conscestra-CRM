@@ -3797,6 +3797,28 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
                          num, priority="high")
         return _line("cx_unexpected", lang).format(num=num), "speech"
 
+    # ---- the claim. The standing policy must permit this and the execution must be
+    #      on record before the order is touched; otherwise a person takes over.
+    from app.core import governance
+    claim = await asyncio.to_thread(
+        governance.claim_policy_execution,
+        "order.cancel", "voice-support", _CANCEL_POLICY,
+        {"order_id": str(order.get("order_id")),
+         "order_number": order.get("order_number"),
+         # As looked up on this call. The status actually replaced is read under
+         # the row lock and recorded in the result.
+         "prior_status": order.get("status"),
+         "verified_via": auth.get("verified_via"),
+         "call_sid": sess.get("call_sid"),
+         "from_masked": (sess.get("from") or "")[-4:]},
+        entity_type="order", entity_id=str(order.get("order_id")))
+    if claim is None:
+        _escalate_cancel(sess, "order_cancel_not_authorised",
+                         "the caller verified, but the standing policy did not "
+                         "authorise this cancellation, or it could not be recorded",
+                         num, priority="high")
+        return _line("cx_unexpected", lang).format(num=num), "speech"
+
     # ---- the write
     result = await asyncio.to_thread(cancel_order_sp, {
         "order_id": order.get("order_id"),
@@ -3813,32 +3835,22 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
     if not result.get("ok"):
         # The order moved between the lookup and the write, or the database was
         # unreachable. Either way the agent must NOT say 'cancelled'.
+        await asyncio.to_thread(
+            governance.finish_policy_execution, claim, "order.cancel",
+            {"error": result.get("reason") or result.get("error"),
+             "prior_status": result.get("prior_status")}, False)
         _escalate_cancel(sess, "order_cancel_race",
                          f"guarded UPDATE affected no rows: "
                          f"{result.get('reason') or result.get('error')}",
                          num, priority="high")
         return _line("cx_race", lang), "speech"
 
-    # ---- audit ledger (pre-authorized, terminal). Never blocks the customer.
-    approval_uuid = None
-    try:
-        from app.core import governance
-        approval_uuid = await asyncio.to_thread(
-            governance.record_preauthorized,
-            "order.cancel", "voice-support", _CANCEL_POLICY,
-            {"order_id": result["order_id"],
-             "order_number": result["order_number"],
-             "prior_status": result.get("prior_status"),
-             "verified_via": auth.get("verified_via"),
-             "call_sid": sess.get("call_sid"),
-             "from_masked": (sess.get("from") or "")[-4:]},
-            {"ok": True, "order_number": result["order_number"],
-             "cancelled_at": str(result.get("cancelled_at")),
-             "prior_status": result.get("prior_status")},
-            entity_type="order", entity_id=result["order_id"],
-            performed_at=result.get("cancelled_at"))
-    except Exception as exc:                              # noqa: BLE001
-        logger.error(f"[voice] cancellation ledger write failed: {exc}")
+    approval_uuid = claim["approval_uuid"]
+    await asyncio.to_thread(
+        governance.finish_policy_execution, claim, "order.cancel",
+        {"order_number": result["order_number"],
+         "cancelled_at": str(result.get("cancelled_at")),
+         "prior_status": result.get("prior_status")}, True)
 
     # ---- the confirmation email. Reached ONLY because the UPDATE returned a
     #      row. The state we read back is what the provider actually said.
@@ -3848,7 +3860,7 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
     # ---- tell a human, whatever happened to the email
     _notify_employee_of_cancellation(order, result, auth.get("verified_via") or "",
                                      email_state, email_detail,
-                                     approval_uuid or "", sess.get("call_sid") or "")
+                                     approval_uuid, sess.get("call_sid") or "")
 
     if email_state != "accepted":
         _escalate_cancel(sess, "order_cancel_email_failed",

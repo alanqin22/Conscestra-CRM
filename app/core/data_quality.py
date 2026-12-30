@@ -17,7 +17,8 @@ a STANDING agent behavior:
                  data.normalize_phones  contact/lead phones → E.164
                  data.merge_contacts    exact-duplicate contacts merged into
                                         the oldest (activities reassigned,
-                                        dupes soft-deleted)
+                                        dupes soft-deleted). SWITCHED OFF for
+                                        Stage 1, see MERGE_CONTACTS_ENABLED
 
 Deterministic SQL only; caps per run (DQ_FIX_LIMIT); idempotent proposals
 (one pending per fix type). Nothing mutates without an approval.
@@ -46,6 +47,12 @@ def _flag(name: str, default: str = "0") -> bool:
 
 ENABLED = _flag("DQ_ENABLED")
 FIX_LIMIT = int(os.getenv("DQ_FIX_LIMIT", "50"))
+
+# Stage 1 decision (B3b-R11). A merge finds its contacts when it runs, so an
+# approval cannot name what will be merged. It stays off until a proposal carries
+# the exact contacts and the execution checks that they are unchanged. This is a
+# constant, not a setting: no environment variable turns it on.
+MERGE_CONTACTS_ENABLED = False
 
 _E164 = r"^\+[0-9]{8,15}$"
 
@@ -228,6 +235,10 @@ def merge_contacts_sp(p: Dict[str, Any]) -> Dict[str, Any]:
     """Merge exact-duplicate contacts (same account + same email): keep the
     OLDEST, reassign the dupes' activities to it, soft-delete the dupes.
     Result records every move — the undo contract."""
+    if not MERGE_CONTACTS_ENABLED:
+        return {"ok": False, "refused": "merge_disabled", "merged": 0,
+                "error": "Automatic contact merging is switched off. Nothing "
+                         "was changed."}
     limit = min(int(p.get("limit", FIX_LIMIT)), FIX_LIMIT)
     merges = []
     conn = get_connection()
@@ -305,6 +316,10 @@ def propose_fixes(force: bool = False) -> Dict[str, Any]:
         n = s.get(detector, {}).get("count", 0)
         if not n:
             skipped.append({action: "nothing to fix"})
+            continue
+        if action == "data.merge_contacts" and not MERGE_CONTACTS_ENABLED:
+            skipped.append({action: f"switched off; {n} duplicate group(s) "
+                                    f"reported, none proposed"})
             continue
         pending = _rows("SELECT 1 FROM action_approvals WHERE action_type=%s "
                         "AND status='pending' LIMIT 1", (action,))

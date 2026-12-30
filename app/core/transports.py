@@ -583,6 +583,8 @@ async def _slack_apply_decision(action: str, approval_uuid: str, token: str,
             ok = res.get("ok")
             if res.get("refused") == "authority":
                 msg = f"⛔ <@{decided_by}> is not an approval authority for this item: {res.get('error')}"
+            elif res.get("refused"):
+                msg = f"⛔ Not approved: {res.get('error')}"
             else:
                 msg = (f"✅ *Approved* by <@{decided_by}> — "
                        + ("executed." if ok else f"execution FAILED: "
