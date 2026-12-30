@@ -213,6 +213,12 @@ def _validate(params: dict) -> List[str]:
         if not params.get('orderId') and not params.get('orderNumber'):
             errors.append(f"'{mode}' requires either 'orderId' or 'orderNumber'")
 
+    # Permanent deletion is not offered: the database refuses it for the application's
+    # login (cancellation_independent_proof.sql), and an archived order can come back.
+    if mode == 'delete' or (mode == 'update' and params.get('action') == 'hard_delete'):
+        errors.append("An order can't be deleted permanently. Archive it instead (soft_delete): "
+                      "it leaves the lists and can be restored")
+
     # update: action required + per-action rules
     if mode == 'update':
         action = params.get('action')
@@ -229,8 +235,6 @@ def _validate(params: dict) -> List[str]:
                 errors.append("update/remove_item requires 'orderItemId'")
             if action == 'change_status' and not params.get('status'):
                 errors.append("update/change_status requires 'status'")
-            if action == 'hard_delete' and params.get('forceHardDelete') is not True:
-                errors.append("update/hard_delete requires 'forceHardDelete': true")
             if action == 'batch_update':
                 if params.get('payload') is None:
                     errors.append("update/batch_update requires 'payload' (object with keys: header, items_to_remove, items_to_add)")
