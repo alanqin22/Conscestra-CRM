@@ -277,7 +277,11 @@ name was not in `schema_migrations` in the dump. Run each as `postgres`, with `O
 1. `REVOKE EXECUTE ON FUNCTION public.fn_erasure_open(text, uuid), public.fn_erasure_close() FROM PUBLIC;`
    (`erasure_s2_object_creation.sql`, which holds this, must not run twice.)
 2. `readonly_role`, `app_role`, `auth_otp_trust_boundary`
-3. `cancellation_authority`, `cancellation_enforcement`, `cancellation_reversal`
+3. `cancellation_authority`, `cancellation_enforcement`, `cancellation_reversal`, `cancellation_independent_proof`.
+   The last one makes a new key, because the old one is not in the backup, and codes sent before the restore stop working.
+   On a new server it also creates the login `crm_cancel_verifier` without a password. Set one with the owner's tool
+   (`cancel_owner.ps1`, mode `verifier`) and put it in `CANCEL_VERIFIER_PASSWORD`. Until then customers cannot cancel online
+   or by phone, and `/health` shows `cancellation_codes_ready` false
 4. `financial_approval_insert_boundary`, `b3b_approval_integrity_boundary`, `governance_policy_record_tax_evidence`
 5. `b3a_auth_credentials_app_write_scope`, `b3a_f01_auth_owner_retire`
 6. `app_definer_function_grants`, `zi_f3_convert_signup_lead_owner_only`, `definer_public_execute_boundary`
