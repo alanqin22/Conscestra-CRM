@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-ad608a999049fc67d0075637a624bd92d82cc72f
+7e9d770b1c743b9468cb587db5e1eba3e503f463
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -992,5 +992,10 @@ ad608a999049fc67d0075637a624bd92d82cc72f
 
 # ad608a9 -- the n8n_legacy removal's disposition renamed from pending to
 # applied, after the owner applied it to Railway. A direct child of 3d62888.
+#
+# NO SQL RUNS because of this pin advance.
+
+# 7e9d770 -- adds tests/test_openai_model_parameters.py, which checks the
+# request each configured OpenAI model receives. A direct child of ad608a9.
 #
 # NO SQL RUNS because of this pin advance.
