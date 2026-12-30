@@ -2288,6 +2288,18 @@ _PENDING_TAX_EVIDENCE_POLICY = (
     "to REQUIRED_MIGRATIONS in the SAME change that records its Railway "
     "application, and not before.")
 
+_PENDING_CANCELLATION_INDEPENDENT_PROOF = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and applied only to throwaway "
+    "databases. Finding S1-R18: the application's login could write the "
+    "records that a cancellation is checked against. This file makes the "
+    "database write them: one-time codes through a second login, "
+    "crm_cancel_verifier, and staff authority only from an owner-released "
+    "approval. Runs after auth_otp_trust_boundary.sql and the three "
+    "cancellation files. The owner sets the login's password when it is "
+    "applied, and it must be applied again after any restore, because its key "
+    "is not in the backup. Move it to REQUIRED_MIGRATIONS in the SAME change "
+    "that records its Railway application, and not before.")
+
 _PENDING_F02A_BACKUP_SCOPE = (
     "PENDING DEPLOYMENT -- authored 2026-12-30 and rehearsed only on throwaway "
     "databases, one of them a restore of the 2026-12-30 production dump. In "
@@ -2488,6 +2500,8 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "synthetic_order_provenance.sql": _PENDING_SYNTHETIC_ORDER_PROVENANCE,
     "cancelled_not_invoiceable.sql": _PENDING_CANCELLED_NOT_INVOICEABLE,
     "cancellation_reversal.sql": _APPLIED_LOCAL_CANCELLATION_REVERSAL,
+    "cancellation_independent_proof.sql": (
+        _PENDING_CANCELLATION_INDEPENDENT_PROOF),
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,

@@ -758,60 +758,29 @@ def _sp_order_cancel(p: Dict[str, Any]) -> Any:
     from app.core import voice_support
     params = dict(p or {})
 
-    # A cancellation approved by a named executive is STAFF authority, and the
-    # approval row already holds both things that authority requires: who
-    # decided, and why. Minting the grant here is what makes the approval queue
-    # -- the staff surface that already exists -- actually able to cancel.
-    #
-    # A policy-executed action is deliberately NOT staff authority. `decided_by`
-    # reads 'policy:<owner>' when a standing policy ran the action with no human
-    # in the loop, and treating that as a human decision would hand an automated
-    # path the accountability of a person who never saw it.
+    # An approval becomes STAFF authority only through the database, and only when
+    # the database owner has released that approval. An executive's decision alone
+    # is not enough: until Stage 2 the application's login could record one that
+    # nobody made (S1-R18). The order and the reason come from the released
+    # approval, not from this call. A policy decision is never staff authority.
     if not params.get("verification_id") and params.get("approval_uuid"):
-        decided_by, reason = _approval_decider(params["approval_uuid"])
-        if decided_by and not str(decided_by).startswith("policy:"):
-            granted = voice_support.grant_staff_cancellation_authority(
-                params.get("order_id"), staff_identity=str(decided_by),
-                reason=(reason or params.get("reason")
-                        or "cancellation approved without a stated reason"))
-            if not granted.get("ok"):
-                return granted
-            params.update({
-                "verification_id": granted["staff_authority_id"],
-                "verification_channel": "staff",
-                "authority_source": "staff",
-                "reason": (reason or params.get("reason")
-                           or "cancellation approved without a stated reason"),
-                "reason_detail": None})
+        granted = voice_support.staff_cancellation_authority(params["approval_uuid"])
+        if not granted.get("ok"):
+            return granted
+        if str(granted["order_id"]) != str(params.get("order_id") or "").strip().lower():
+            return {"ok": False, "error": "the released approval names another order"}
+        params.update({
+            "verification_id": granted["staff_authority_id"],
+            "verification_channel": "staff", "authority_source": "staff",
+            "reason": granted["reason"], "reason_detail": None})
 
     if not params.get("verification_id"):
         return {"ok": False, "error": "no customer authorization",
                 "reason": "an agent capability permits initiating a "
                           "cancellation; it is not evidence that the customer "
                           "authorised this one. A verification record, or an "
-                          "approval decided by a named human, is required."}
+                          "approval that the database owner released, is required."}
     return voice_support.cancel_order_sp(params)
-
-
-def _approval_decider(approval_uuid):
-    """(decided_by, decision_reason) for one approval, or (None, None).
-
-    Read here rather than passed in, because the caller must not be able to
-    name its own approver.
-    """
-    from app.core.database import get_connection
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT decided_by, decision_reason FROM action_approvals"
-                        " WHERE approval_uuid = %s::uuid", (str(approval_uuid),))
-            row = cur.fetchone()
-        return (row[0], row[1]) if row else (None, None)
-    except Exception as exc:                                       # noqa: BLE001
-        logger.warning(f"[a2a] could not read approval {approval_uuid}: {exc}")
-        return (None, None)
-    finally:
-        conn.close()
 
 
 def _sp_scoring_activate(p: Dict[str, Any]) -> Any:
@@ -1161,7 +1130,7 @@ CAPABILITIES: Dict[str, Capability] = _reg(
                "statuses (pending/processing/ready) are enforced inside the "
                "UPDATE, not by the caller, so a shipped or delivered order "
                "cannot be cancelled through this capability by anyone; "
-               "undo restores the prior status",
+               "a cancelled order is reopened only by the database owner",
                sp=_sp_order_cancel,
                params_schema=(('order_id',), ('reason', 'reason_detail', 'channel', 'verified_via', 'call_sid', 'updated_by', 'order_number',
                                              'verification_id', 'verification_channel', 'authority_source', 'approval_uuid'))),

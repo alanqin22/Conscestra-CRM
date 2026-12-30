@@ -525,6 +525,11 @@ def _run_governance_sla_sweep() -> None:
     except Exception as exc:
         logger.error(f"[Governance] alert SLA sweep failed: {exc}", exc_info=True)
     try:
+        from app.core import identity_exception
+        identity_exception.remind()
+    except Exception as exc:
+        logger.error(f"[Governance] identity exception reminder failed: {exc}", exc_info=True)
+    try:
         from app.core import critic
         res = critic.review_pending()
         if res.get("reviewed"):
