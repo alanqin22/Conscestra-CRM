@@ -3,8 +3,8 @@
     python -m scripts.check_backup_scope --target local|railway
 
 Read-only and catalogue-only: it never selects a verifier. sql/f02a_backup_principal.sql and
-sql/f02a_readonly_without_verifiers.sql make these statements true. Re-running readonly_role.sql undoes the second one, because it
-grants SELECT on every table; this is what notices.
+sql/f02a_readonly_without_verifiers.sql make these statements true. A copy of readonly_role.sql from before 2026-12-30 undoes the second
+one, and gives back the one-time-code secret, because it grants SELECT on every table; this is what notices. The nightly backup looks too.
 """
 import argparse
 import os

@@ -38,23 +38,71 @@ them somewhere else if the data justifies it.
 
     python -m scripts.backup_railway              # dump + verify + prune
     python -m scripts.backup_railway --dump-only  # skip the restore drill
+
+THE LOGIN, AND WHERE IT MAY APPEAR
+----------------------------------
+    --login-file FILE     the login, encrypted by Windows for this user (F02-A)
+    --settings-root DIR   the folder with .env and backups/ (this repository)
+    --anchor FILE         the certificate authority the server must prove itself to
+    --anchor-sha256 HEX   the approved digest of that file
+
+Without --login-file the login is RAILWAY_DB_URL and the anchor is
+BACKUP_SSLROOTCERT. A server on another machine is never contacted without an
+anchor: every connection uses sslmode=verify-full, so neither the password nor
+the data goes to a machine that merely answers at the address.
+
+The password reaches pg_dump through standard input and a file in the
+container's memory. It is not an argument, not an environment variable and not in
+`docker inspect`; child processes get a short list of ordinary variables rather
+than this process's environment; and messages are redacted before they are
+printed. Of .env, only the BACKUP_* settings are read with --login-file.
+
+THE RECEIPT
+-----------
+Beside each dump: railway-<stamp>.receipt.json. It ties the archive's SHA-256 to
+this run, to the login the DATABASE reported for the session that dumped it, to
+the restore comparison and to the monitor's answer.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-import shutil
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from urllib.parse import unquote, urlsplit
 
-from app.core import config as _config          # noqa: E402,F401  (loads .env)
+
+def _argument(name: str) -> str:
+    """The value after --name, or ''. Read this early because the settings below
+    depend on --settings-root."""
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[:-1] else ""
+
+
+ROOT = Path(_argument("--settings-root") or Path(__file__).resolve().parents[1])
+LOGIN_FILE = _argument("--login-file")
+
+
+def _load_settings() -> None:
+    """Settings from .env; a variable that is already set wins.
+
+    With a login file only BACKUP_* is taken, so the application's secrets never
+    enter this process. RAILWAY_DB_URL is needed only without one."""
+    from dotenv import dotenv_values
+    for k, v in dotenv_values(ROOT / ".env").items():
+        if v is not None and (k.startswith("BACKUP_") or (k == "RAILWAY_DB_URL" and not LOGIN_FILE)):
+            os.environ.setdefault(k, v)
+
+
+_load_settings()
 
 BACKUP_DIR = Path(os.getenv("BACKUP_DIR", str(ROOT / "backups")))
 KEEP = int(os.getenv("BACKUP_KEEP", "14"))
@@ -152,47 +200,160 @@ HIGHLIGHT = ("accounts", "contacts", "opportunities", "orders", "activities",
 PG_IMAGE = os.getenv("BACKUP_PG_IMAGE", "pgvector/pgvector:pg18")
 
 
-def _server_major(dsn: str) -> int:
-    import psycopg2
-    conn = psycopg2.connect(dsn)
+class Source:
+    """The production database: where it is, who logs in, and how it proves itself."""
+
+    def __init__(self):
+        if LOGIN_FILE:
+            try:
+                rec = json.loads(_unprotect(Path(LOGIN_FILE).read_bytes()).decode("utf-8"))
+                self.host, self.port, self.dbname, self.user, self.password = (
+                    str(rec[k]) for k in ("host", "port", "dbname", "user", "password"))
+            except Exception as exc:                            # noqa: BLE001
+                raise SystemExit(f"the saved login could not be read ({type(exc).__name__})") from None
+        else:
+            u = urlsplit((os.environ.pop("RAILWAY_DB_URL", "") or "").strip())
+            if not u.hostname:
+                raise SystemExit("RAILWAY_DB_URL is not set")
+            self.host, self.port = u.hostname, str(u.port or 5432)
+            self.dbname, self.user = unquote(u.path.lstrip("/")), unquote(u.username or "")
+            self.password = unquote(u.password or "")
+        for v in (self.host, self.port, self.dbname, self.user):
+            if not re.fullmatch(r"[A-Za-z0-9_.\-]+", v):
+                raise SystemExit("the login has an unexpected character in its host, port, database or user")
+        if not self.password or re.search(r"[\r\n\0]", self.password):
+            raise SystemExit("the login has no usable password")
+        _SECRETS.append(self.password)
+
+        self.anchor = _argument("--anchor") or os.getenv("BACKUP_SSLROOTCERT", "").strip()
+        if not self.anchor:
+            raise SystemExit("no certificate authority given (--anchor or BACKUP_SSLROOTCERT); "
+                             "production is not contacted without one")
+        self.anchor = str(Path(self.anchor).resolve())
+        try:
+            pem = Path(self.anchor).read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"the certificate authority file could not be read ({type(exc).__name__})") from None
+        if pem.count(b"-----BEGIN CERTIFICATE-----") != 1:
+            raise SystemExit("the certificate authority file must hold exactly one certificate")
+        self.anchor_sha256 = hashlib.sha256(pem).hexdigest()
+        want = _argument("--anchor-sha256").lower()
+        if (LOGIN_FILE or want) and self.anchor_sha256 != want:
+            raise SystemExit("the certificate authority file is not the approved one")
+
+    def connect(self, name: str = "crm_backup_check"):
+        import psycopg2
+        return psycopg2.connect(host=self.host, port=self.port, dbname=self.dbname, user=self.user,
+                                password=self.password, sslmode="verify-full", sslrootcert=self.anchor,
+                                gssencmode="disable", connect_timeout=20, application_name=name)
+
+    def conninfo(self, name: str) -> str:
+        """For pg_dump, inside the container. Everything but the password."""
+        return (f"host={self.host} port={self.port} dbname={self.dbname} user={self.user} "
+                f"sslmode=verify-full sslrootcert=/anchor.crt gssencmode=disable connect_timeout=20 "
+                f"passfile=/run/login/pgpass application_name={name}")
+
+    def passfile(self) -> bytes:
+        secret = self.password.replace("\\", "\\\\").replace(":", "\\:")
+        return f"*:*:*:*:{secret}\n".encode("utf-8")
+
+
+_SECRETS: list = []
+
+
+def _redact(text: str) -> str:
+    """Remove the password, and the user part of any database address."""
+    for secret in _SECRETS:
+        text = text.replace(secret, "[hidden]")
+    return re.sub(r"(postgres(?:ql)?://)[^\s@/]*@", r"\1[hidden]@", text or "")
+
+
+def _unprotect(data: bytes) -> bytes:
+    """Decrypt with Windows for the current user (DPAPI)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("n", wintypes.DWORD), ("p", ctypes.POINTER(ctypes.c_char))]
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    fn = crypt.CryptUnprotectData
+    fn.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                   wintypes.DWORD, ctypes.POINTER(Blob)]
+    fn.restype = wintypes.BOOL
+    k32.LocalFree.argtypes, k32.LocalFree.restype = [ctypes.c_void_p], ctypes.c_void_p
+    buf = ctypes.create_string_buffer(data, len(data))
+    src, dst = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), Blob()
+    if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(dst)):      # 1: never show a window
+        raise OSError(ctypes.get_last_error(), "Windows could not decrypt the login")
     try:
-        with conn.cursor() as cur:
-            cur.execute("SHOW server_version")
-            return int(cur.fetchone()[0].split(".")[0])
+        return ctypes.string_at(dst.p, dst.n)
     finally:
-        conn.close()
+        k32.LocalFree(ctypes.cast(dst.p, ctypes.c_void_p))
 
 
-def _docker(*args, mount: Path = None) -> subprocess.CompletedProcess:
-    """Run a PostgreSQL client tool inside a matching-version container.
-
-    pg_dump REFUSES to dump a server newer than itself, and pg_restore cannot
-    read an archive from a newer major version. Railway runs 18; the local
-    client here is 17. Rather than require a client upgrade on every machine
-    that takes a backup, the tool is pinned to the SERVER's major version and
-    run in a container — which also makes the drill reproducible on any host
-    with Docker, instead of depending on what happens to be installed.
-    """
-    cmd = ["docker", "run", "--rm", "--network", "host"]
-    if mount:
-        cmd += ["-v", f"{mount}:/backup"]
-    cmd += [PG_IMAGE, *args]
-    return subprocess.run(cmd, capture_output=True, text=True)
+# What a child process may know. Everything else, above all anything secret, stays here.
+_CHILD_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "HOME", "USERPROFILE", "HOMEDRIVE",
+              "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMW6432", "USERNAME",
+              "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"}
 
 
-def _tool(name: str) -> str:
-    """Find a PostgreSQL binary. Windows installs are not on PATH by default."""
-    from shutil import which
-    found = which(name)
-    if found:
-        return found
-    for base in sorted(Path("C:/Program Files/PostgreSQL").glob("*/bin"),
-                       reverse=True):
-        exe = base / f"{name}.exe"
-        if exe.exists():
-            return str(exe)
-    raise SystemExit(f"{name} not found. Install PostgreSQL client tools, or add "
-                     f"them to PATH.")
+def _run(*args, stdin: bytes = None) -> subprocess.CompletedProcess:
+    """Run docker with a minimal environment. Output comes back as redacted text."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV}
+    r = subprocess.run(["docker", *args], capture_output=True, env=env,
+                       **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
+    r.stdout, r.stderr = (_redact(x.decode("utf-8", "replace")) for x in (r.stdout, r.stderr))
+    return r
+
+
+def _pg_dump(src: Source, name: str, out: str, snapshot: str) -> subprocess.CompletedProcess:
+    """pg_dump inside a container of the server's major version.
+
+    pg_dump REFUSES to dump a server newer than itself, and pg_restore cannot read
+    an archive from a newer major version. Railway runs 18; the local client here
+    is 17. Rather than require a client upgrade on every machine that takes a
+    backup, the tool is pinned to the server's major version.
+
+    The shell writes standard input to a file in memory that only root in this
+    container can read, and is then replaced by pg_dump, which reads it as a
+    password file."""
+    return _run("run", "--rm", "-i", "--log-driver", "none", "--name", name.replace("_", "-"),
+                "--tmpfs", "/run/login:size=64k,mode=0700", "-v", f"{src.anchor}:/anchor.crt:ro",
+                "-v", f"{BACKUP_DIR}:/backup", "--entrypoint", "sh", PG_IMAGE,
+                "-c", 'umask 077; cat > /run/login/pgpass; exec pg_dump "$@"', "pg_dump",
+                "-d", src.conninfo(name), f"--snapshot={snapshot}", "--no-password",
+                "-Fc", "--no-owner", "--no-acl",
+                *[f"--exclude-schema={x}" for x in EXCLUDE_SCHEMAS],
+                *[f"--exclude-table={x}" for x in EXCLUDE_TABLES],
+                "-f", f"/backup/{out}", stdin=src.passfile())
+
+
+class Watch(threading.Thread):
+    """Ask the database who is dumping it.
+
+    The login pg_dump was given is this script's own claim. pg_stat_activity is
+    the server's: the login, whether that session is encrypted, and when it
+    started. A login may see its own sessions there."""
+
+    def __init__(self, src: Source, name: str):
+        super().__init__(daemon=True)
+        self.src, self.name_, self.seen, self.done = src, name, None, threading.Event()
+
+    def run(self):
+        try:
+            conn = self.src.connect("crm_backup_watch")
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                while not self.seen and not self.done.wait(0.2):
+                    cur.execute("SELECT a.usename::text, s.ssl, s.version, a.backend_start::text FROM pg_catalog.pg_stat_activity a "
+                                "JOIN pg_catalog.pg_stat_ssl s USING (pid) WHERE a.application_name = %s", (self.name_,))
+                    r = cur.fetchone()
+                    if r:
+                        self.seen = dict(zip(("login", "tls", "tls_version", "started"), r))
+            conn.close()
+        except Exception as exc:                                # noqa: BLE001
+            print(f"  the dump session could not be observed: {type(exc).__name__}")
 
 
 def _stderr_excerpt(text: str, head: int = 1200, tail: int = 400) -> str:
@@ -234,7 +395,7 @@ def _prunable(directory: Path) -> tuple:
     return beyond, empty
 
 
-def _assert_excluded_are_empty(dsn: str) -> None:
+def _assert_excluded_are_empty(conn) -> None:
     """Confirm the schemas the dump skips still hold nothing worth keeping.
 
     Size is read from the catalog rather than counted, because row-level
@@ -244,19 +405,14 @@ def _assert_excluded_are_empty(dsn: str) -> None:
     """
     if not EXCLUDE_SCHEMAS:
         return
-    import psycopg2
-    conn = psycopg2.connect(dsn)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT n.nspname, c.relname, pg_relation_size(c.oid) AS bytes
-                  FROM pg_class c
-                  JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE c.relkind = 'r' AND n.nspname = ANY(%s)
-                 ORDER BY bytes DESC""", (EXCLUDE_SCHEMAS,))
-            rows = cur.fetchall()
-    finally:
-        conn.close()
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT n.nspname, c.relname, pg_relation_size(c.oid) AS bytes
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind = 'r' AND n.nspname = ANY(%s)
+             ORDER BY bytes DESC""", (EXCLUDE_SCHEMAS,))
+        rows = cur.fetchall()
     total = sum(r[2] for r in rows)
     print(f"  skipping {', '.join(EXCLUDE_SCHEMAS)} "
           f"({len(rows)} tables, {total:,} bytes)")
@@ -284,7 +440,7 @@ def _excluded_tables_in(schema: str) -> list:
     return out
 
 
-def _assert_unreadable_are_excluded(dsn: str) -> None:
+def _assert_unreadable_are_excluded(conn) -> None:
     """Confirm the dump role can read every table this backup claims to carry.
 
     A table the dump role cannot read cannot be backed up by this path. Each
@@ -299,22 +455,17 @@ def _assert_unreadable_are_excluded(dsn: str) -> None:
     membership as well as direct grants -- the distinction that hid this exact
     defect from four earlier gates -- and it costs nothing on a large table.
     """
-    import psycopg2
-    conn = psycopg2.connect(dsn)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT n.nspname, c.relname,
-                       has_table_privilege(current_user, c.oid, 'SELECT')
-                  FROM pg_class c
-                  JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE c.relkind IN ('r', 'p')
-                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-                   AND NOT (n.nspname = ANY(%s))
-                 ORDER BY 1, 2""", (EXCLUDE_SCHEMAS,))
-            rows = cur.fetchall()
-    finally:
-        conn.close()
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT n.nspname, c.relname,
+                   has_table_privilege(current_user, c.oid, 'SELECT')
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p')
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND NOT (n.nspname = ANY(%s))
+             ORDER BY 1, 2""", (EXCLUDE_SCHEMAS,))
+        rows = cur.fetchall()
 
     declared = {q if "." in q else f"public.{q}" for q in EXCLUDE_TABLES}
     unreadable = {f"{n}.{t}" for n, t, ok in rows if not ok}
@@ -349,7 +500,7 @@ def _assert_unreadable_are_excluded(dsn: str) -> None:
             f"what they held.")
 
 
-def _assert_sequences_readable(dsn: str) -> None:
+def _assert_sequences_readable(conn) -> None:
     """Confirm the dump role can read the sequences, which cannot be excluded.
 
     pg_dump reads every sequence it dumps to capture `last_value`, and a
@@ -370,22 +521,17 @@ def _assert_sequences_readable(dsn: str) -> None:
     as "42 objects nothing in the repo reads" -- true of the repo's queries,
     and false of pg_dump, which is the one consumer that reads all of them.
     """
-    import psycopg2
-    conn = psycopg2.connect(dsn)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT n.nspname, c.relname,
-                       has_sequence_privilege(current_user, c.oid, 'SELECT')
-                  FROM pg_class c
-                  JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE c.relkind = 'S'
-                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-                   AND NOT (n.nspname = ANY(%s))
-                 ORDER BY 1, 2""", (EXCLUDE_SCHEMAS,))
-            rows = cur.fetchall()
-    finally:
-        conn.close()
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT n.nspname, c.relname,
+                   has_sequence_privilege(current_user, c.oid, 'SELECT')
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind = 'S'
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND NOT (n.nspname = ANY(%s))
+             ORDER BY 1, 2""", (EXCLUDE_SCHEMAS,))
+        rows = cur.fetchall()
     blocked = [f"{n}.{s}" for n, s, ok in rows if not ok]
     if not blocked:
         print(f"  all {len(rows)} sequences readable")
@@ -406,105 +552,153 @@ def _assert_sequences_readable(dsn: str) -> None:
         f"far narrower than pg_read_all_data and leaves auth_secrets unreadable.")
 
 
-def _counts(dsn: str, tables=None) -> dict:
+def _identity(conn) -> dict:
+    """What the server says about this session and itself."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT session_user::text, current_user::text, current_database()::text, current_setting('server_version'),
+                              (SELECT system_identifier::text FROM pg_catalog.pg_control_system()),
+                              (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid())""")
+        return dict(zip(("session_user", "current_user", "database", "server_version", "system_identifier", "tls"), cur.fetchone()))
+
+
+# F02-A step 2. An older sql/readonly_role.sql, or a restore, gives the audit
+# login SELECT on whole tables again, and with it the password verifiers and the
+# one-time-code secret. That secret is withheld whether or not step 2 has run.
+_STEP2 = "f02a_readonly_without_verifiers.sql"
+_VERIFIERS = (("auth_credentials", "password_hash"), ("auth_credentials", "salt"), ("password_reset_tokens", "token_hash"))
+
+
+def _reopened_verifiers(conn) -> list:
+    """What the audit login can read again although it was withheld."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.schema_migrations') IS NOT NULL AND to_regrole('crm_readonly') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            return []
+        cur.execute("SELECT to_regclass('public.auth_secrets') IS NOT NULL AND "
+                    "coalesce(has_any_column_privilege('crm_readonly', to_regclass('public.auth_secrets'), 'SELECT'), false)")
+        out = ["auth_secrets"] if cur.fetchone()[0] else []
+        cur.execute("SELECT 1 FROM public.schema_migrations WHERE filename = %s", (_STEP2,))
+        if not cur.fetchone():
+            return out
+        for t, c in _VERIFIERS:
+            cur.execute("SELECT has_column_privilege('crm_readonly', a.attrelid, a.attnum, 'SELECT') FROM pg_catalog.pg_attribute a "
+                        "WHERE a.attrelid = to_regclass('public.' || %s) AND a.attname = %s", (t, c))
+            r = cur.fetchone()
+            if r and r[0]:
+                out.append(f"{t}.{c}")
+        return out
+
+
+def _counts(query, tables=None) -> dict:
     """Exact row counts for every ordinary table in `public`, in one round trip.
+
+    `query` takes SQL and returns rows of text or numbers: production through its
+    connection, the restored copy through psql inside its container.
 
     reltuples would be cheaper and is an ESTIMATE — useless for deciding whether
     a restore reproduced the data. A generated UNION ALL gives exact counts for
     all 223 tables at the cost of a single query."""
-    import psycopg2
-    conn = psycopg2.connect(dsn)
-    try:
-        with conn.cursor() as cur:
-            if tables is None:
-                # The excluded tables are left out here as well as from the
-                # dump. Counting a table the dump does not carry would compare
-                # production against a restore that was never meant to hold it,
-                # and selecting from one the role may not read raises before
-                # any of that matters.
-                cur.execute("""SELECT c.relname FROM pg_class c
-                                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                                WHERE n.nspname = 'public' AND c.relkind = 'r'
-                                  AND c.relname <> ALL(%s)
-                                ORDER BY 1""",
-                            (_excluded_tables_in("public"),))
-                tables = [r[0] for r in cur.fetchall()]
-            if not tables:
-                return {}
-            # A table present in production but ABSENT here is the failure this
-            # exists to catch, so it must be reported rather than raised.
-            cur.execute("""SELECT c.relname FROM pg_class c
-                             JOIN pg_namespace n ON n.oid = c.relnamespace
-                            WHERE n.nspname='public' AND c.relkind='r'""")
-            present = {r[0] for r in cur.fetchall()}
-            missing = [t for t in tables if t not in present]
-            tables = [t for t in tables if t in present]
-            if not tables:
-                return {t: None for t in missing}
-            union = " UNION ALL ".join(
-                f'SELECT {chr(39)}{t}{chr(39)} AS t, count(*) AS n FROM public."{t}"'
-                for t in tables)
-            cur.execute(union)
-            out = {r[0]: r[1] for r in cur.fetchall()}
-            out.update({t: None for t in missing})   # None = table not present
-            return out
-    finally:
-        conn.close()
+    present = {r[0] for r in query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                                   "WHERE n.nspname = 'public' AND c.relkind = 'r'")}
+    if tables is None:
+        # The excluded tables are left out here as well as from the dump.
+        # Counting a table the dump does not carry would compare production
+        # against a restore that was never meant to hold it, and selecting from
+        # one the role may not read raises before any of that matters.
+        tables = sorted(present - set(_excluded_tables_in("public")))
+    # A table present in production but ABSENT here is the failure this exists to
+    # catch, so it must be reported rather than raised.
+    out = {t: None for t in tables if t not in present}
+    here = [t for t in tables if t in present]
+    if here:
+        out.update((r[0], int(r[1])) for r in query(" UNION ALL ".join(
+            "SELECT '%s' AS t, count(*) AS n FROM public.\"%s\"" % (t.replace("'", "''"), t.replace('"', '""')) for t in here)))
+    return out
+
+
+def _save_receipt(dump: Path, receipt: dict) -> None:
+    path = dump.with_suffix(".receipt.json")
+    path.write_text(json.dumps(receipt, indent=1), encoding="utf-8", newline="\n")
+    print(f"  receipt: {path.name}")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for part in iter(lambda: fh.read(1 << 20), b""):
+            h.update(part)
+    return h.hexdigest()
 
 
 def main() -> int:
-    src = (os.getenv("RAILWAY_DB_URL") or "").strip()
-    if not src:
-        raise SystemExit("RAILWAY_DB_URL is not set")
-    local = (os.getenv("DB_DSN") or "").strip()
-    if not local:
-        raise SystemExit("DB_DSN is not set — needed for the restore drill")
-
+    # libpq reads PG* variables for anything a connection leaves out.
+    for k in [k for k in os.environ if k.upper().startswith("PG")]:
+        del os.environ[k]
+    src = Source()
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     dump = BACKUP_DIR / f"railway-{stamp}.dump"
+    receipt = {"kind": "backup receipt", "stamp": stamp, "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+               "script_sha256": _sha256(Path(__file__)), "anchor_sha256": src.anchor_sha256, "sslmode": "verify-full"}
 
     # ── dump ────────────────────────────────────────────────────────────────
-    # COUNT BEFORE DUMPING, NOT AFTER.
+    # COUNT AND DUMP THE SAME SNAPSHOT.
     #
-    # pg_dump takes a consistent snapshot at its START, and this dump runs for
-    # ~200s over the public proxy while the scheduler keeps indexing. Comparing
-    # the restore against production AFTER the dump therefore compares a
-    # snapshot with a moving source: content_embeddings read 3,570 restored
-    # against 3,698 live and the run failed, with nothing actually wrong.
-    #
-    # The correct assertion is that a restore contains AT LEAST what existed
-    # when the dump began. Anything written during the window is legitimately
-    # absent; anything MISSING is data loss.
-    major = _server_major(src)
-    print(f"  production is PostgreSQL {major}; using {PG_IMAGE} client tools")
-    _assert_excluded_are_empty(src)
-    _assert_unreadable_are_excluded(src)
-    _assert_sequences_readable(src)
-    before = _counts(src)
-    print(f"  production before dump: {len(before)} tables, "
-          f"{sum(v for v in before.values() if v):,} rows")
-    # Write under a name the retention glob cannot match, and rename only
-    # after pg_dump reports success.
-    #
-    # A failed dump is not always empty. On 2026-09-27 two runs stopped partway
-    # through COPY and left 2.3 MB archives that pg_restore reads without
-    # complaint, because the table of contents is written first. They were
-    # counted as backups and displaced three real ones. Neither file size nor
-    # archive readability separates a partial custom-format dump from a
-    # complete one, so neither can be the test. The exit code is the only
-    # signal that means anything, and a file that does not yet carry the final
-    # name cannot be mistaken for a backup by anything -- including a run
-    # killed partway, or a power loss.
-    partial = dump.with_suffix(".dump.partial")
-    for stale in BACKUP_DIR.glob("railway-*.dump.partial"):
-        stale.unlink()
-    t0 = time.perf_counter()
-    r = _docker("pg_dump", src, "-Fc", "--no-owner", "--no-acl",
-                *[f"--exclude-schema={x}" for x in EXCLUDE_SCHEMAS],
-                *[f"--exclude-table={x}" for x in EXCLUDE_TABLES],
-                "-f", f"/backup/{partial.name}", mount=BACKUP_DIR)
-    dump_s = time.perf_counter() - t0
+    # The dump runs for a minute or more while the application keeps writing.
+    # Counting production before or after it therefore compares the restore with
+    # a moving source: content_embeddings once read 3,570 restored against 3,698
+    # live and the run failed, with nothing actually wrong. This transaction
+    # holds one snapshot, the counts are read in it, and pg_dump is told to use
+    # it, so the restore must match exactly at any hour. Any difference is a
+    # defect.
+    conn = src.connect()
+    try:
+        conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
+
+        def production(sql):
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                return cur.fetchall()
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
+        receipt["database"] = who = _identity(conn)
+        major = int(who["server_version"].split(".")[0])
+        print(f"  production is PostgreSQL {major}; using {PG_IMAGE} client tools")
+        print(f"  the database reports login {who['session_user']}, TLS {'on' if who['tls'] else 'OFF'}, certificate verified")
+        _assert_excluded_are_empty(conn)
+        _assert_unreadable_are_excluded(conn)
+        _assert_sequences_readable(conn)
+        receipt["verifiers_reopened"] = reopened = _reopened_verifiers(conn)
+        want = _counts(production)
+        print(f"  production before dump: {len(want)} tables, "
+              f"{sum(v for v in want.values() if v):,} rows")
+        snapshot = production("SELECT pg_export_snapshot()")[0][0]
+        # Write under a name the retention glob cannot match, and rename only
+        # after pg_dump reports success.
+        #
+        # A failed dump is not always empty. On 2026-09-27 two runs stopped partway
+        # through COPY and left 2.3 MB archives that pg_restore reads without
+        # complaint, because the table of contents is written first. They were
+        # counted as backups and displaced three real ones. Neither file size nor
+        # archive readability separates a partial custom-format dump from a
+        # complete one, so neither can be the test. The exit code is the only
+        # signal that means anything, and a file that does not yet carry the final
+        # name cannot be mistaken for a backup by anything -- including a run
+        # killed partway, or a power loss.
+        partial = dump.with_suffix(".dump.partial")
+        for stale in BACKUP_DIR.glob("railway-*.dump.partial"):
+            stale.unlink()
+        name = f"crm_backup_{stamp}"
+        watch = Watch(src, name)
+        watch.start()
+        t0 = time.perf_counter()
+        r = _pg_dump(src, name, partial.name, snapshot)
+        dump_s = time.perf_counter() - t0
+        watch.done.set()
+        watch.join(30)
+        conn.rollback()
+    finally:
+        conn.close()
     if r.returncode != 0:
         if partial.exists():
             partial.unlink()
@@ -512,22 +706,33 @@ def main() -> int:
     partial.rename(dump)
     size_mb = dump.stat().st_size / 1e6
     print(f"  dumped   {size_mb:7.1f} MB in {dump_s:6.1f}s -> {dump.name}")
+    receipt.update(dump=dump.name, dump_session=watch.seen, archive_bytes=dump.stat().st_size, archive_sha256=_sha256(dump))
+    print(f"  the database saw the dump session as {watch.seen['login'] if watch.seen else 'NOT OBSERVED'}")
 
     if "--dump-only" in sys.argv:
         print("  --dump-only: restore drill skipped (RTO NOT measured this run)")
+        _save_receipt(dump, receipt)
         return 0
 
     # ── restore into a THROWAWAY container of the production major version ──
     # Restoring into a different major version proves nothing about whether
     # production could be rebuilt from this file.
+    #
+    # The container has no network, so it needs neither a port nor a password.
+    # It holds a full copy of the customer data for a few seconds; it used to
+    # listen on every interface of this machine with a fixed password.
     cname = f"restore-drill-{stamp}"
-    subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-    up = subprocess.run(
-        ["docker", "run", "-d", "--name", cname, "-e", "POSTGRES_PASSWORD=drill",
-         "-p", "55432:5432", "-v", f"{BACKUP_DIR}:/backup", PG_IMAGE],
-        capture_output=True, text=True)
+    up = _run("run", "-d", "--name", cname, "--network", "none", "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+              "-v", f"{BACKUP_DIR}:/backup:ro", PG_IMAGE)
     if up.returncode != 0:
         raise SystemExit(f"could not start the restore container:\n{up.stderr[-500:]}")
+
+    def psql(sql, db=SCRATCH_DB):
+        p = _run("exec", "-i", cname, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", db, "-qAt", "-F", "\t",
+                 "-v", "ON_ERROR_STOP=1", stdin=sql.encode("utf-8"))
+        if p.returncode != 0:
+            raise SystemExit(f"the restored copy could not be read:\n{_stderr_excerpt(p.stderr)}")
+        return [line.split("\t") for line in p.stdout.splitlines()]
 
     bad, restore_s = [], 0.0
     try:
@@ -540,34 +745,26 @@ def main() -> int:
         # the script printed "restored in 0.2s <-- THIS IS THE RTO" for a restore
         # that never happened.
         #
-        # A real TCP connection from the host, twice a second apart, is the only
-        # signal that the final server is accepting work.
-        import psycopg2
-        probe = f"postgresql://postgres:drill@127.0.0.1:55432/postgres"
+        # The temporary server does not listen on TCP, so a query over 127.0.0.1
+        # that succeeds twice, a second apart, is the final server.
         ready = 0
         for _ in range(90):
             time.sleep(1)
-            try:
-                psycopg2.connect(probe, connect_timeout=2).close()
-                ready += 1
-                if ready >= 2:
-                    break
-            except Exception:
-                ready = 0
+            p = _run("exec", cname, "psql", "-h", "127.0.0.1", "-U", "postgres", "-qAtc", "SELECT 1")
+            ready = ready + 1 if p.returncode == 0 else 0
+            if ready >= 2:
+                break
         else:
             raise SystemExit("restore container never accepted TCP connections")
 
-        r = subprocess.run(["docker", "exec", cname, "createdb", "-U", "postgres",
-                            SCRATCH_DB], capture_output=True, text=True)
+        r = _run("exec", cname, "createdb", "-U", "postgres", SCRATCH_DB)
         if r.returncode != 0:
             raise SystemExit(f"createdb failed — the restore did NOT run:\n"
                              f"{r.stderr[-400:]}")
 
         t0 = time.perf_counter()
-        r = subprocess.run(
-            ["docker", "exec", cname, "pg_restore", "-U", "postgres", "-d",
-             SCRATCH_DB, "--no-owner", "--no-acl", "-j", "4",
-             f"/backup/{dump.name}"], capture_output=True, text=True)
+        r = _run("exec", cname, "pg_restore", "-U", "postgres", "-d", SCRATCH_DB,
+                 "--no-owner", "--no-acl", "-j", "4", f"/backup/{dump.name}")
         restore_s = time.perf_counter() - t0
 
         # pg_restore exits non-zero for WARNINGS too (extensions and roles it
@@ -575,38 +772,35 @@ def main() -> int:
         # is whether tables actually landed — checked before any timing is
         # reported as an RTO, because a number attached to a failed restore is
         # worse than no number.
-        chk = subprocess.run(
-            ["docker", "exec", cname, "psql", "-U", "postgres", "-d", SCRATCH_DB,
-             "-tAc", "SELECT count(*) FROM information_schema.tables "
-                     "WHERE table_schema='public'"],
-            capture_output=True, text=True)
-        landed = int((chk.stdout or "0").strip() or 0)
+        landed = int(psql("SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")[0][0])
         if landed == 0:
             raise SystemExit(f"pg_restore produced NO tables — the restore "
                              f"failed:\n{r.stderr[-600:]}")
         print(f"  restored {landed:4} tables in {restore_s:6.1f}s  <-- THIS IS THE RTO")
 
-        target = f"postgresql://postgres:drill@127.0.0.1:55432/{SCRATCH_DB}"
-        want = _counts(src)                       # every table in production
-        got = _counts(target, list(want))         # the same list, restored
+        got = _counts(psql, list(want))           # the same list, restored
         bad = [t for t in want if want[t] != got.get(t)]
         print(f"\ncomparing ALL {len(want)} tables; showing the main ones:")
         print(f"\n{'table':24} {'production':>11} {'restored':>10}")
         for t in sorted(HIGHLIGHT):
             if t in want:
                 flag = "" if want[t] == got.get(t) else "   <-- MISMATCH"
-                print(f"  {t:24} {want[t]:11} {got.get(t, 0):10}{flag}")
+                print(f"  {t:24} {want[t]:11} {got.get(t) or 0:10}{flag}")
         for t in sorted(bad):                     # never hide a mismatch
             if t not in HIGHLIGHT:
                 g = got.get(t)
                 shown = "ABSENT" if g is None else str(g)
                 print(f"  {t:24} {want[t]:11} {shown:>10}   <-- MISMATCH")
     finally:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        _run("rm", "-f", cname)
+    receipt.update(tables_restored=landed, tables_compared=len(want), rows_compared=sum(want.values()), mismatched=sorted(bad),
+                   archive_unchanged=_sha256(dump) == receipt["archive_sha256"], dump_seconds=round(dump_s, 1),
+                   restore_seconds=round(restore_s, 1))
 
     old, empty = _prunable(BACKUP_DIR)
     for f in old + empty:
         f.unlink()
+        f.with_suffix(".receipt.json").unlink(missing_ok=True)
     if old:
         print(f"\npruned {len(old)} dump(s) beyond the {KEEP} most recent")
     if empty:
@@ -616,7 +810,8 @@ def main() -> int:
         print(f"\nRESTORE VERIFICATION FAILED on: {', '.join(bad)}")
         print("  The dump exists but does not reproduce production. Do not")
         print("  treat it as a backup until this is explained.")
-        _ping(False, f"restore verification failed on: {', '.join(bad)}")
+        receipt["monitor"] = {"reported": "fail", "http": _ping(False, f"restore verification failed on: {', '.join(bad)}")}
+        _save_receipt(dump, receipt)
         return 1
     print(f"\nverified: every checked table matches production")
     if EXCLUDE_TABLES:
@@ -625,11 +820,41 @@ def main() -> int:
     print(f"  RPO = time since this ran.  RTO = {restore_s:.0f}s + provisioning.")
 
     _mirror(dump)
-    _ping(True, f"verified {len(want)} tables; restore {restore_s:.1f}s")
+    if reopened:
+        # The backup is good. The monitor is the only channel somebody reads, so
+        # a security control that was undone is reported there as a failure.
+        print(f"\nSECURITY: crm_readonly can read {', '.join(reopened)} again. An older "
+              f"sql/readonly_role.sql or a restore undid F02-A; run its owner tool with -Mode verify.")
+        receipt["monitor"] = {"reported": "fail", "http": _ping(False, "the backup is verified, but crm_readonly can read what "
+                                                                       "was withheld from it again (F02-A was undone)")}
+        _save_receipt(dump, receipt)
+        return 2
+    receipt["monitor"] = {"reported": "ok", "http": _ping(True, f"verified {len(want)} tables; restore {restore_s:.1f}s")}
+    _save_receipt(dump, receipt)
     return 0
 
 
-def _ping(ok: bool, detail: str = "") -> None:
+def _guarded() -> int:
+    """Run main() so that no failure can print a login. A traceback is replaced by
+    the kind of error, where it happened, and its redacted text."""
+    code = 1
+    try:
+        code = main()
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            print(_redact(exc.code))
+        else:
+            code = exc.code or 0
+    except BaseException as exc:                                # noqa: BLE001
+        tb = exc.__traceback__
+        while tb.tb_next:
+            tb = tb.tb_next
+        print(f"backup failed: {type(exc).__name__} at line {tb.tb_lineno}: {_redact(str(exc))}")
+    print(f"backup finished, exit {code}", flush=True)
+    return code
+
+
+def _ping(ok: bool, detail: str = ""):
     """Tell a dead-man's-switch service this run finished, and how.
 
     The backup verifies itself thoroughly and then tells nobody. Every failure
@@ -642,10 +867,11 @@ def _ping(ok: bool, detail: str = "") -> None:
     absence of a report IS the alert. That is the property a status check cannot
     have: it can only tell you about runs that happened.
 
-    Never raises. A monitoring call that can break a backup is a bad trade."""
+    Never raises. A monitoring call that can break a backup is a bad trade.
+    Returns the monitor's HTTP status, or None when it was not reached."""
     base = os.getenv("BACKUP_PING_URL", "").strip()
     if not base:
-        return
+        return None
     url = base.rstrip("/") + ("" if ok else "/fail")
     try:
         import urllib.request
@@ -654,9 +880,11 @@ def _ping(ok: bool, detail: str = "") -> None:
             headers={"User-Agent": "backup_railway"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f"  pinged monitor ({'ok' if ok else 'FAIL'}): {resp.getcode()}")
+            return resp.getcode()
     except Exception as exc:                                    # noqa: BLE001
         print(f"  monitor ping failed (backup itself is unaffected): "
-              f"{type(exc).__name__}: {exc}")
+              f"{type(exc).__name__}")
+        return None
 
 
 def _mirror(dump_path: Path) -> None:
@@ -702,4 +930,4 @@ def _mirror(dump_path: Path) -> None:
 
 
 if __name__ == "__main__":                                   # pragma: no cover
-    raise SystemExit(main())
+    raise SystemExit(_guarded())
