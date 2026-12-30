@@ -119,9 +119,11 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_approval_executes_verified_row.py",  # an approval executes the row it verified
     "test_release_guard_transport_flags.py",  # dev transport flags block a deployed start
     "test_unmetered_model_is_refused.py",  # an unmeterable model is refused
-    "test_new01_whatsapp_refused.py",  # WhatsApp inbound refused in code (NEW-01)
-    "test_new02_no_staff_by_number.py",  # no staff access by telephone number (NEW-02)
-    "test_release_guard_containment.py",  # containment is a startup invariant; webhooks name verifiers
+    # RECOVERY RELEASE ONLY. This is the 2026-12-30 live release with the B3b
+    # changes. It does not contain the Stage 1 code that these three files test,
+    # so WhatsApp stays contained by TRANSPORTS_ENABLED=0, as it is today:
+    # test_new01_whatsapp_refused.py, test_new02_no_staff_by_number.py,
+    # test_release_guard_containment.py.
     "test_zi_f1_signin_fail_closed.py",  # sign-in refuses a NULL hash (ZI-F1)
     "test_zi_f1_no_vulnerable_signin_artifact.py",  # no active SQL restores the pre-ZI-F1 sign-in (ZIF1-O01)
     "test_zi_f3_convert_signup_lead_owner_only.py",  # only the owner may run the signup conversion (ZI-F3)
