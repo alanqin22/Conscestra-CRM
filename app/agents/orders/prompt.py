@@ -240,7 +240,6 @@ Actions:
 - change_status   — change status only
 - soft_delete     — mark deleted (recoverable)
 - restore         — undo soft delete
-- hard_delete     — permanent removal (requires forceHardDelete:true)
 - batch_update    — single-call bulk edit (routed directly from web form; do NOT generate this)
 
 Examples:
@@ -250,12 +249,12 @@ Examples:
 {"mode":"update","action":"change_status","orderNumber":"SO-2026-000123","status":"delivered"}
 {"mode":"update","action":"soft_delete","orderId":"uuid","updatedBy":"emp-uuid"}
 {"mode":"update","action":"restore","orderId":"uuid"}
-{"mode":"update","action":"hard_delete","orderId":"uuid","forceHardDelete":true}
 
 ============================================================
-5. delete   (alias → hard_delete)
+5. delete   → always soft_delete
 ============================================================
-{"mode":"delete","orderId":"uuid","forceHardDelete":true}
+Orders are never deleted permanently. For any request to delete an order, use:
+{"mode":"update","action":"soft_delete","orderId":"uuid"}
 
 ============================================================
 6. account_search   ← UNIFIED FORM TYPEAHEAD
@@ -313,7 +312,7 @@ Employee Attribution:
 orderItemId: Required for remove_item. Value comes from items[].order_item_id in get_detail.
 
 Soft Delete: Sets deleted_at; recoverable via restore action.
-Hard Delete: Permanent. Requires forceHardDelete:true.
+Permanent deletion is not available.
 
 ------------------------------------------------------------
 🎯  USER REQUEST → JSON QUICK REFERENCE
