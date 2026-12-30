@@ -57,14 +57,30 @@ _OPENAI_TEMPERATURE_PREFIXES = ("gpt-4", "gpt-3.5")
 # same as "works on our account".
 _REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "minimal").strip()
 
+# gpt-6-luna reasons at 'medium' effort unless told otherwise, and reasoning
+# tokens count toward the completion limit. The web chat (sdr) and the phone
+# line (voice_support) limit a reply to 220 tokens, so at the default effort a
+# reply can be spent on reasoning and arrive empty. 'none' gives the behaviour
+# of the models it replaces (gpt-4.1, gpt-4o-mini), which do not reason.
+#
+# The documented values are listed because 'minimal', the gpt-5 value and the
+# default above, is not one of them. A configured value outside the list is
+# ignored for this model instead of failing every call.
+_LUNA_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+
 
 def _openai_chat_kwargs(model: str) -> Dict[str, Any]:
     m = (model or "").lower()
     if m.startswith(_OPENAI_TEMPERATURE_PREFIXES):
         return {"temperature": 0.1}
+    if m.startswith("gpt-6-luna"):
+        if not _REASONING_EFFORT:
+            return {}
+        return {"reasoning_effort": _REASONING_EFFORT
+                if _REASONING_EFFORT in _LUNA_EFFORTS else "none"}
     # 'minimal' is a GPT-5-family value. The o-series accepts only
-    # low/medium/high and rejects 'minimal', and support in later families is
-    # unverified, so it is sent to gpt-5 models only.
+    # low/medium/high and rejects 'minimal', and support in other later
+    # families is unverified, so it is sent to gpt-5 models only.
     if _REASONING_EFFORT and m.startswith("gpt-5"):
         return {"reasoning_effort": _REASONING_EFFORT}
     return {}

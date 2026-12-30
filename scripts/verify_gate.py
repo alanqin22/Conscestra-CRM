@@ -118,6 +118,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_approval_executes_verified_row.py",  # an approval executes the row it verified
     "test_release_guard_transport_flags.py",  # dev transport flags block a deployed start
     "test_unmetered_model_is_refused.py",  # an unmeterable model is refused
+    "test_openai_model_parameters.py",     # the request is one the model accepts
 ])
 
 
