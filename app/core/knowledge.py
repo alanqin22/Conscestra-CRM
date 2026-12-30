@@ -417,16 +417,24 @@ def _rewrite_query(text: str) -> Optional[str]:
     """Corrective query rewrite — ONLY fires after a retrieval MISS on a real
     customer channel, so it costs nothing on hits. A lite LLM condenses the
     noisy message ('uh yeah so I was wondering about…') to its core question;
-    None on any failure (the miss then just logs a gap as before)."""
+    None on any failure (the miss then just logs a gap as before).
+
+    The query is always ENGLISH, because the articles are. A Chinese question
+    has no keyword half, so it must clear ANSWERABILITY_HI on similarity alone,
+    and the right article often scores just below it: four Mandarin refund
+    questions measured 0.45-0.48 against 0.50. Reworded in Chinese, the retry
+    met the same limit and failed again. In English the keyword half can
+    confirm the match."""
     if not REWRITE_ENABLED:
         return None
     try:
         from app.core.graph_utils import _get_llm
         resp = _get_llm(tier="lite", caller="kb_rewrite").invoke([
             {"role": "system", "content":
-                "Rewrite the customer's message as a short knowledge-base "
-                "search query capturing its core question — at most 10 plain "
-                "words, no punctuation. Reply with ONLY the query."},
+                "Rewrite the customer's message as a short ENGLISH "
+                "knowledge-base search query capturing its core question, "
+                "translating it if needed - at most 10 plain words, no "
+                "punctuation. Reply with ONLY the query."},
             {"role": "user", "content": text[:400]}])
         q = (resp.content if hasattr(resp, "content") else str(resp)).strip()
         return q[:120] if q and len(q.split()) <= 14 else None

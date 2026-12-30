@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-7e9d770b1c743b9468cb587db5e1eba3e503f463
+54747ec6dcb1afaf9d01abc5922aaa8a2180c0dc
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -997,5 +997,11 @@
 
 # 7e9d770 -- adds tests/test_openai_model_parameters.py, which checks the
 # request each configured OpenAI model receives. A direct child of ad608a9.
+#
+# NO SQL RUNS because of this pin advance.
+
+# 54747ec -- adds tests/test_kb_rewrite_language.py, which checks that a
+# question which finds nothing is searched again in English. A direct child of
+# 7e9d770.
 #
 # NO SQL RUNS because of this pin advance.
