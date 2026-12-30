@@ -2215,6 +2215,12 @@ async def approve(approval_uuid: str, decided_by: str = "human",
                                      else "ck_b3b_owner_release_required"]
         return {"ok": False, "refused": code, "error": text,
                 "status": ap["status"], "approval_uuid": approval_uuid}
+    from app.core import identity_exception
+    if mode == gp.EXECUTIVE and identity_exception.lapsed():
+        return {"ok": False, "refused": "identity_exception_ended",
+                "error": f"the exception that allowed an executive to decide this ended on "
+                         f"{identity_exception.ENDS}; it needs a new signed decision or an owner release",
+                "status": ap["status"], "approval_uuid": approval_uuid}
     token = str(_uuid_mod.uuid4())
     try:
         claimed = _claim_execution(approval_uuid, decided_by, reason, token, via,
