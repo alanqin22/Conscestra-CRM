@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-411c6e4fd97a914eb0b9d80ec6017c9f055c0698
+bf09bf10aeba4d1b46ceea01e9cb8aa5224ece83
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1090,3 +1090,11 @@
 # Stage 1 candidate line with B3b). Both sides add files only; nothing conflicts.
 #
 # NO SQL RUNS because of this pin advance.
+
+# bf09bf1 -- sql/b3b_approval_integrity_boundary.sql judges the execution mode on the
+# standing-policy route as well as on approvals, refuses a record created after the
+# event, and drops the undo transition. Adds tests/mutation_capability.py, which
+# three cancellation tests import and which was never committed. A direct child of
+# 411c6e4.
+#
+# NO SQL RUNS because of this pin advance: the B3b file is still pending.

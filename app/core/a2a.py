@@ -1730,6 +1730,13 @@ async def _dispatch_inner(req: A2ARequest, cid: str,
     if cap.kind == "write" and not req.govern_bypass:
         from app.core import governance
         from app.core import governance_policy as gp
+        contained = (gp.contained_policy(req.intent, gp.policy_for(req.intent))
+                     if governance.ENABLED else gp.containment(req.intent))
+        if contained:
+            logger.warning(f"[a2a] {req.intent} NOT executed — {contained}")
+            return A2AResult(False, req.intent, cap.agent, cid,
+                             outcome=REJECTED,
+                             error=f"refused: {contained}. Nothing was dispatched.")
         if governance.ENABLED:
             # ACTIVATION (docs/governance/activation_plan.md §9–§10). The
             # decision is read from the action's POLICY ROW, never from the
@@ -1956,10 +1963,9 @@ def _close_policy_execution(req: "A2ARequest", cid: str, pol: Dict[str, Any],
                        f"finished for {req.intent}: {exc}")
     # SAMPLED_REVIEW raises a review work item for a share of executions.
     #
-    # GUARDED ON ok AND ON THE CLAIM, which the previous version was not: it
-    # ran off `aid`, and `record_preauthorized` returns None on failure, so a
-    # lost ledger row could still raise an alert whose affected_id pointed at
-    # an approval that was never written. A review item for a refused action
+    # GUARDED ON ok AND ON THE CLAIM. An earlier version was not, so a lost
+    # ledger row could still raise an alert whose affected_id pointed at an
+    # approval that was never written. A review item for a refused action
     # is worse than none -- it sends someone to look at a row that is not there.
     if not ok or pol.get("decision_mode") != "SAMPLED_REVIEW":
         return

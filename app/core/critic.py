@@ -500,8 +500,8 @@ def _checks_identity_materialize(ap: Dict[str, Any]) -> List[Dict[str, str]]:
     out.append(_f("evidence", "ok" if conf >= 0.90 else "warn",
                   f"match confidence {conf:.2f}"
                   + ("" if conf >= 0.90 else " — below 0.90, review the pair closely")))
-    out.append(_f("reversible", "ok",
-                  "every moved row is recorded; the merge is undoable from the audit"))
+    out.append(_f("reversible", "warn",
+                  "every moved row is recorded, but Undo is not available in this release"))
     return out
 
 
