@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-bf09bf10aeba4d1b46ceea01e9cb8aa5224ece83
+b07fdb0ff79ed17d505e94b1957c058c25d6e777
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1098,3 +1098,9 @@ bf09bf10aeba4d1b46ceea01e9cb8aa5224ece83
 # 411c6e4.
 #
 # NO SQL RUNS because of this pin advance: the B3b file is still pending.
+
+# b07fdb0 -- tests only: suites declare the execution mode of their own test action
+# types, and tests/jobcontainment.py, which mutation_capability.py imports, is
+# committed. A direct child of bf09bf1.
+#
+# NO SQL RUNS because of this pin advance.

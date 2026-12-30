@@ -3680,6 +3680,9 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
         "order.cancel", "voice-support", _CANCEL_POLICY,
         {"order_id": str(order.get("order_id")),
          "order_number": order.get("order_number"),
+         # As looked up on this call. The status actually replaced is read under
+         # the row lock and recorded in the result.
+         "prior_status": order.get("status"),
          "verified_via": auth.get("verified_via"),
          "call_sid": sess.get("call_sid"),
          "from_masked": (sess.get("from") or "")[-4:]},
