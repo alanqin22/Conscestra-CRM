@@ -188,7 +188,8 @@ later with no connection to the restore.
 
 **The dump does not contain this table. Not its rows, and not its definition.**
 
-The backup connects as `crm_readonly`, and on 2026-10-05 the OTP trust boundary
+The backup connected as `crm_readonly` (as `crm_backup` once F02-A is applied; it cannot read this
+table either), and on 2026-10-05 the OTP trust boundary
 revoked `pg_read_all_data` from that role precisely so the audit credential
 could not read the pepper. A table the dump role cannot read cannot be dumped:
 `pg_dump` issues a single `LOCK TABLE` covering its whole dump set before it
@@ -247,6 +248,13 @@ SELECT has_table_privilege('crm_readonly','public.auth_secrets','SELECT');  -- f
 SELECT count(*) FROM auth_secrets WHERE secret_key = 'otp_pepper';          -- 1
 BEGIN; SELECT fn_otp_issue(...); ROLLBACK;   -- must return status 'ok'
 ```
+
+### 4b-1. Recreate the backup login (once F02-A is applied to production)
+
+The dump carries no roles, so a new cluster has no `crm_backup`, and a restore gives `crm_readonly` whatever
+`readonly_role.sql` grants, which includes the password verifiers. As `postgres`, run
+`governance/sql/f02a_backup_principal.sql`, give the role a new password, then run
+`governance/sql/f02a_readonly_without_verifiers.sql`. `python -m scripts.check_backup_scope --target railway` must report HELD.
 
 ### 4b-2. MANDATORY — close the SECURITY DEFINER boundary before serving
 
