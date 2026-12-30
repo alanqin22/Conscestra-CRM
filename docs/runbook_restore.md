@@ -267,6 +267,25 @@ The dump carries no roles, so a new cluster has no `crm_backup`, and a restore g
 `governance/sql/f02a_backup_principal.sql`, give the role a new password, then run
 `governance/sql/f02a_readonly_without_verifiers.sql`. `python -m scripts.check_backup_scope --target railway` must report HELD.
 
+### 4b-1a. MANDATORY — re-apply the permission files, in this order
+
+A restore strips every permission, and `app_role.sql` then grants the application more than it may have. The files
+below take that back. The order was measured on 2026-12-30 on a restore of a database that held the Stage 1 changes;
+others fail (`definer_public_execute_boundary.sql` stops at a function that a later file closes). Skip a file whose
+name was not in `schema_migrations` in the dump. Run each as `postgres`, with `ON_ERROR_STOP=1`:
+
+1. `REVOKE EXECUTE ON FUNCTION public.fn_erasure_open(text, uuid), public.fn_erasure_close() FROM PUBLIC;`
+   (`erasure_s2_object_creation.sql`, which holds this, must not run twice.)
+2. `readonly_role`, `app_role`, `auth_otp_trust_boundary`
+3. `cancellation_authority`, `cancellation_enforcement`, `cancellation_reversal`
+4. `financial_approval_insert_boundary`, `b3b_approval_integrity_boundary`, `governance_policy_record_tax_evidence`
+5. `b3a_auth_credentials_app_write_scope`, `b3a_f01_auth_owner_retire`
+6. `app_definer_function_grants`, `zi_f3_convert_signup_lead_owner_only`, `definer_public_execute_boundary`
+7. The two `f02a_` files, as described above
+
+Then these must all succeed: `check_definer_boundary`, `check_approval_integrity`, `check_credential_write_scope` and
+`check_backup_scope` (`python -m scripts.<name>`).
+
 ### 4b-2. MANDATORY — close the SECURITY DEFINER boundary before serving
 
 **The dump is taken `--no-owner --no-acl`, so a restored database has no
@@ -294,7 +313,7 @@ which one it used — so there is no doubt which database was checked.
 | Exit | Meaning | Action |
 |---|---|---|
 | **0** | no SECURITY DEFINER function is executable by PUBLIC | proceed to §4c |
-| **1** | at least one is, and each is named | **do not scale the app up.** Run `python -m scripts.migrate`: the chain carries `app_definer_function_grants.sql` and `definer_public_execute_boundary.sql`, which re-establish the named application grants and then close PUBLIC. Measured on a restored database: both apply cleanly with no operator step first, and the check then returns 0. For a function named here that those two do not cover, re-apply the artifact that owns it -- never a blanket grant |
+| **1** | at least one is, and each is named | **do not scale the app up.** Run `python -m scripts.migrate`: the chain carries `app_definer_function_grants.sql` and `definer_public_execute_boundary.sql`, which re-establish the named application grants and then close PUBLIC. They apply cleanly only after the steps in §4b-1a, and the check then returns 0. For a function named here that those two do not cover, re-apply the artifact that owns it -- never a blanket grant |
 | **2** | the check could not run | **do not proceed.** A check that could not run is not a check that passed |
 
 **Exit 0 is required before §4c.** Do not issue a blanket grant to clear a
