@@ -1,0 +1,163 @@
+"""Assert that the B3b approval and policy guards are in force and complete.
+
+sql/b3b_approval_integrity_boundary.sql lets the application role tighten a
+governance policy and never loosen one, runs approvals through a fixed state
+machine, and requires an owner release for high-risk action types. Guards of
+that kind are undone quietly: a trigger is disabled, sql/app_role.sql grants the
+writes back, a re-run of an older file drops a function's fixed search_path, or
+a new SECURITY DEFINER function writes the same tables. This reports each.
+Read-only.
+
+EXIT CODES
+  0  every guard is in force
+  1  at least one is not
+  2  the facts could not be established. NEVER treated as a pass.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+CONTAINED, OPEN, UNDETERMINED = 0, 1, 2
+APP_ROLE = "crm_app"
+GOVERNED = ["action_approvals", "governance_action_policies", "governance_action_policy_history",
+            "governance_policies", "governance_policy_changes"]
+OWNER_ONLY = ["governance_tunable_limits", "approval_execution_modes", "approval_releases"]
+# trigger -> (table, required tgtype bits: 1 row, 2 before, 4 insert, 8 delete, 16 update, 32 truncate)
+GUARDS = {
+    "trg_zz_b3b_approval_lifecycle": ("action_approvals", 1 | 2 | 4 | 8 | 16),
+    "trg_zz_b3b_policy_tighten_only": ("governance_action_policies", 1 | 2 | 4 | 8 | 16),
+    "trg_zz_b3b_tunable_tighten_only": ("governance_policies", 1 | 2 | 4 | 8 | 16),
+    "trg_financial_approval_needs_proposition": ("action_approvals", 1 | 2 | 4 | 16),
+    "trg_financial_decision_names_an_executive": ("action_approvals", 1 | 2 | 4 | 16),
+    "trg_approval_proposition_immutable": ("action_approvals", 1 | 2 | 16),
+}
+OWNER_FUNCTIONS = ["fn_release_approval", "fn_revoke_approval_release"]
+_WRITES = re.compile(r"\b(?:insert\s+into|update(?:\s+only)?|delete\s+from(?:\s+only)?|truncate(?:\s+table)?|merge\s+into)\s+"
+                     r"(?:public\.)?\"?(%s)\b" % "|".join(GOVERNED + OWNER_ONLY), re.I)
+
+
+def failures(cur) -> list:
+    """Problems with the guards; an empty list means all are in force."""
+    out = []
+    cur.execute("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s)", (APP_ROLE,))
+    if not cur.fetchone()[0]:
+        return ["%s does not exist" % APP_ROLE]
+    cur.execute("SELECT t FROM unnest(%s::text[]) t WHERE to_regclass('public.' || t) IS NULL", (GOVERNED + OWNER_ONLY,))
+    absent = [r[0] for r in cur.fetchall()]
+    if absent:
+        return ["table absent: %s" % ", ".join(absent)]
+
+    cur.execute("""SELECT t.tgrelid::regclass::text, t.tgname, t.tgenabled::text, t.tgtype::int
+                     FROM pg_trigger t WHERE NOT t.tgisinternal
+                      AND t.tgrelid = ANY (SELECT to_regclass('public.' || x) FROM unnest(%s::text[]) x)""", (GOVERNED + OWNER_ONLY,))
+    have = {(tbl.replace("public.", ""), name): (en, typ) for tbl, name, en, typ in cur.fetchall()}
+    wanted = [(t, n, bits) for n, (t, bits) in GUARDS.items()] + [(t, "trg_b3b_owner_only", 4 | 8 | 16 | 32) for t in OWNER_ONLY]
+    for table, name, bits in wanted:
+        en, typ = have.get((table, name), (None, 0))
+        if en is None:
+            out.append("%s has no trigger %s" % (table, name))
+        elif en not in ("O", "A"):
+            out.append("%s on %s is disabled" % (name, table))
+        elif typ & bits != bits:
+            out.append("%s on %s no longer covers every operation" % (name, table))
+
+    cur.execute("""SELECT t, p FROM unnest(%(own)s::text[]) t, unnest(ARRAY['INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p
+                    WHERE has_table_privilege(%(app)s, to_regclass('public.' || t), p)
+                   UNION ALL
+                   SELECT t, p FROM unnest(%(gov)s::text[]) t, unnest(ARRAY['TRUNCATE','TRIGGER']) p
+                    WHERE has_table_privilege(%(app)s, to_regclass('public.' || t), p) ORDER BY 1, 2""",
+                {"own": OWNER_ONLY, "gov": GOVERNED, "app": APP_ROLE})
+    out += ["%s holds %s on %s" % (APP_ROLE, p, t) for t, p in cur.fetchall()]
+    cur.execute("""SELECT relname FROM pg_class WHERE oid = ANY (SELECT to_regclass('public.' || x) FROM unnest(%s::text[]) x)
+                      AND pg_has_role(%s, relowner, 'MEMBER') ORDER BY 1""", (GOVERNED + OWNER_ONLY, APP_ROLE))
+    out += ["%s owns, or belongs to the owner of, %s" % (APP_ROLE, r[0]) for r in cur.fetchall()]
+    cur.execute("SELECT has_schema_privilege(%s, 'public', 'CREATE')", (APP_ROLE,))
+    if cur.fetchone()[0]:
+        out.append("%s can create objects in schema public" % APP_ROLE)
+
+    cur.execute("""SELECT f, (SELECT bool_or(has_function_privilege(%s, p.oid, 'EXECUTE')) FROM pg_proc p
+                               WHERE p.proname = f AND p.pronamespace = 'public'::regnamespace) FROM unnest(%s::text[]) f""",
+                (APP_ROLE, OWNER_FUNCTIONS))
+    for f, can in cur.fetchall():
+        if can is None:
+            out.append("function %s is absent" % f)
+        elif can:
+            out.append("%s can execute %s" % (APP_ROLE, f))
+
+    cur.execute("""SELECT DISTINCT p.proname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+                    WHERE NOT t.tgisinternal AND t.tgrelid = ANY (SELECT to_regclass('public.' || x) FROM unnest(%s::text[]) x)
+                      AND NOT EXISTS (SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%%' AND c LIKE '%%pg_temp')
+                    ORDER BY 1""", (GOVERNED + OWNER_ONLY,))
+    out += ["trigger function %s has no fixed search_path" % r[0] for r in cur.fetchall()]
+
+    # A definer function runs as its owner. The guards still judge session_user,
+    # so this is a second line: such a function should not exist unreviewed.
+    cur.execute("""SELECT p.oid::regprocedure::text, p.prosrc FROM pg_proc p
+                    WHERE p.prosecdef AND has_function_privilege(%s, p.oid, 'EXECUTE') ORDER BY 1""", (APP_ROLE,))
+    for sig, src in cur.fetchall():
+        hit = _WRITES.search(re.sub(r"--[^\n]*", "", src))
+        if hit:
+            out.append("SECURITY DEFINER %s, which %s can execute, writes %s" % (sig, APP_ROLE, hit.group(1)))
+    return out
+
+
+def _dsn(explicit):
+    if explicit:
+        return explicit, "--dsn"
+    for var in ("DATABASE_URL", "DB_DSN"):
+        if os.getenv(var):
+            return os.environ[var], var
+    try:
+        from app.core.config import get_settings
+        return get_settings().db_dsn, "app settings"
+    except Exception:
+        return None, "none"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--dsn")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    dsn, source = _dsn(args.dsn)
+    if not dsn:
+        print("UNDETERMINED: no DSN available", file=sys.stderr)
+        return UNDETERMINED
+    try:
+        import psycopg2
+        conn = psycopg2.connect(dsn)
+        conn.set_session(readonly=True, autocommit=True)
+    except Exception as exc:
+        print("UNDETERMINED: cannot connect: %s" % type(exc).__name__, file=sys.stderr)
+        return UNDETERMINED
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            db = cur.fetchone()[0]
+            found = failures(cur)
+    except Exception as exc:
+        print("UNDETERMINED: catalogue unreadable: %s" % type(exc).__name__, file=sys.stderr)
+        return UNDETERMINED
+    finally:
+        conn.close()
+    verdict = OPEN if found else CONTAINED
+    if args.json:
+        print(json.dumps({"database": db, "dsn_source": source, "verdict": "OPEN" if found else "CONTAINED",
+                          "exit": verdict, "failures": found}, indent=1))
+        return verdict
+    print("APPROVAL INTEGRITY check: %s (dsn from %s)" % (db, source))
+    for f in found:
+        print("  FAIL  %s" % f)
+    print("  %s" % ("OPEN: %d problem(s)" % len(found) if found else "CONTAINED: every approval and policy guard is in force"))
+    return verdict
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -477,6 +477,81 @@ def _check_transport_dev_flags() -> Dict[str, Any]:
                         f"Unset {'it' if len(on) == 1 else 'them'}.")}
 
 
+def _check_transport_containment() -> Dict[str, Any]:
+    """Refuse a deployed start with the inbound transports switched on.
+
+    Findings NEW-01 and NEW-02 were contained on 2026-11-15 by configuration
+    (TRANSPORTS_ENABLED=0). This check makes that containment a startup
+    invariant: a configuration change alone cannot re-open the transports,
+    because the deployment refuses to start. Re-enabling them is a reviewed
+    code change to this check, made under a separate owner decision.
+
+    It is DELIBERATELY BROAD. TRANSPORTS_ENABLED gates Slack and Teams as well
+    as WhatsApp, so this also holds Slack and Teams off. That is a temporary
+    global restriction while the containment stands, not a decision to retire
+    them; relaxing it for Slack or Teams is its own future decision. WhatsApp
+    is refused in code regardless of this setting.
+
+    Its OK message is the containment line printed at every start, so the
+    state is visible in the deploy log without a request to the service. It
+    names settings, never their values.
+    """
+    # The default is written out, not inherited: transports.py has its own
+    # `_flag` whose default is "1", and two same-named helpers with different
+    # defaults are exactly how this check and the module it guards could come
+    # to disagree. The interpretation here must match `transports.ENABLED`:
+    # on only for 1/true/yes/on, off for anything else, including absent.
+    raw = os.getenv("TRANSPORTS_ENABLED")
+    if _flag("TRANSPORTS_ENABLED", "0"):
+        return {"control": "transport_containment", "ok": False, "severity": "blocking",
+                "message": ("TRANSPORTS_ENABLED is on. The inbound transports are held "
+                            "off while findings NEW-01/NEW-02 are contained; re-enabling "
+                            "them needs a reviewed code change and an owner decision, "
+                            "not a configuration change. Set it to 0 or remove it.")}
+    if raw is not None and raw.strip().lower() not in ("", "0", "false", "no", "off"):
+        # Unrecognised (e.g. a typo): the transports module treats it as off,
+        # and so does this check, but it is named so the typo gets fixed.
+        return {"control": "transport_containment", "ok": False, "severity": "advisory",
+                "message": ("TRANSPORTS_ENABLED holds an unrecognised value, which is "
+                            "treated as off. Containment is in force; set it to 0 or "
+                            "remove it so the intent is explicit.")}
+    return {"control": "transport_containment", "ok": True, "severity": "ok",
+            "message": ("containment in force: inbound transports off (Slack and "
+                        "Teams included, temporarily); WhatsApp inbound refused in "
+                        "code; staff access by telephone number removed")}
+
+
+def _check_retired_staff_numbers() -> Dict[str, Any]:
+    """Refuse a deployed start with a telephone-number staff allowlist set.
+
+    SMS_OPERATOR_NUMBERS and VOICE_OPERATOR_NUMBERS granted live CRM access on
+    a caller-ID match. That tier was removed (finding NEW-02) and no code reads
+    either variable. They are RETIRED and PROHIBITED, which is not the same as
+    absent: a value in one is refused, so the privilege cannot come back by
+    configuration if code reading it is ever reintroduced. Any variable whose
+    name contains OPERATOR_NUMBERS is treated the same way, so a renamed copy
+    is caught as well. Empty or 'none' is only a reminder to remove it. Values
+    are never printed.
+    """
+    present = sorted(n for n in os.environ if "OPERATOR_NUMBERS" in n.upper())
+    if not present:
+        return {"control": "retired_staff_numbers", "ok": True, "severity": "ok",
+                "message": "no telephone-number staff allowlist is configured"}
+    holding = [n for n in present
+               if os.environ[n].strip().lower() not in ("", "none", "off", "-")]
+    if holding:
+        return {"control": "retired_staff_numbers", "ok": False, "severity": "blocking",
+                "message": (f"{', '.join(holding)} {'holds' if len(holding) == 1 else 'hold'} "
+                            f"a value. Staff access by telephone number was removed "
+                            f"(finding NEW-02) and these settings are retired. "
+                            f"Remove {'it' if len(holding) == 1 else 'them'}.")}
+    return {"control": "retired_staff_numbers", "ok": False, "severity": "advisory",
+            "message": (f"retired setting{'s' if len(present) > 1 else ''} "
+                        f"{', '.join(present)} present but empty or 'none'; "
+                        f"nothing reads {'them' if len(present) > 1 else 'it'}. "
+                        f"Remove {'them' if len(present) > 1 else 'it'} when convenient.")}
+
+
 def _check_admin_token() -> Dict[str, Any]:
     tok = (os.getenv("ADMIN_API_TOKEN") or "").strip()
     if not tok:
@@ -919,6 +994,7 @@ def _check_db_privileges() -> Dict[str, Any]:
 CHECKS = (_check_calendar_feed, _check_api_auth,
           _check_public_read_corpus, _check_guest_demo, _check_blocked_passwords,
           _check_admin_token, _check_transport_dev_flags,
+          _check_transport_containment, _check_retired_staff_numbers,
           _check_training_ack, _check_secret_strength,
           _check_configuration_integrity, _check_public_url,
           _check_email_call_sites, _check_capability_registry,

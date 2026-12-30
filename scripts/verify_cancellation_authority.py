@@ -57,7 +57,8 @@ SNAPSHOT = REPO / "scripts" / ".cancellation_preflight.json"
 # difference between a re-pin and a tamper.
 ARTIFACTS = ["cancellation_authority.sql",
              "cancellation_enforcement.sql",
-             "cancellation_reversal.sql"]
+             "cancellation_reversal.sql",
+             "cancellation_independent_proof.sql"]
 
 
 def _dsn(target):
@@ -191,6 +192,34 @@ def _catalog(cur):
         out.append((f"6  {tname} on the intended operation", ok,
                     f"table={rel} BEFORE={before} UPDATE={on_update} "
                     f"INSERT={on_insert}"))
+
+    # 6b. WHO MAY SUPPLY THE PROOF (S1-R18), as effective privileges.
+    cur.execute("SELECT to_regprocedure('public.fn_cancel_confirm(uuid, text, text)') IS NOT NULL "
+                "AND to_regrole('crm_cancel_verifier') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        out.append(("6b the application cannot supply its own proof", False,
+                    "cancellation_independent_proof.sql is not applied"))
+        return out
+    cur.execute("""
+        SELECT string_agg(x, '; ') FROM (
+          SELECT 'crm_app can write ' || t AS x
+            FROM unnest(ARRAY['order_cancel_verifications', 'order_cancel_staff_authority',
+                              'cancellation_authorization', 'contact_destination_changes']) t
+           WHERE has_table_privilege('crm_app', 'public.' || t, 'INSERT')
+              OR has_table_privilege('crm_app', 'public.' || t, 'UPDATE')
+              OR has_table_privilege('crm_app', 'public.' || t, 'DELETE')
+              OR NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = ('public.' || t)::regclass
+                                AND g.tgname = 'trg_cancel_evidence_owner_only' AND g.tgenabled = 'O')
+          UNION ALL
+          SELECT 'crm_app can run ' || p.proname FROM pg_proc p
+           WHERE p.pronamespace = 'public'::regnamespace
+             AND p.proname IN ('fn_cancel_issue', 'fn_cancel_confirm', 'fn_cancel_abandon', 'fn_cancel_code_hash')
+             AND has_function_privilege('crm_app', p.oid, 'EXECUTE')
+          UNION ALL
+          SELECT 'crm_app can read auth_secrets'
+           WHERE has_any_column_privilege('crm_app', 'public.auth_secrets', 'SELECT')) s""")
+    bad = cur.fetchone()[0]
+    out.append(("6b the application cannot supply its own proof", bad is None, bad or "no write, no code function, no key"))
     return out
 
 

@@ -659,9 +659,13 @@ def _sp_kb_publish(p: Dict[str, Any]) -> Any:
 
 def _sp_meeting_book(p: Dict[str, Any]) -> Any:
     """Booking: check the owner's real availability and book the meeting
-    (invite via signed .ics link; email only under AUTOSEND + verified)."""
+    (invite via signed .ics link; email only under AUTOSEND + verified).
+
+    `governed`: on this route the record must be a live lead or a customer with a
+    verified contact, the time must be ahead, and one open meeting per record is
+    the limit. A person using /booking/book is not restricted by these."""
     from app.core import booking
-    return booking.book_sp(p or {})
+    return booking.book_sp(p or {}, governed=True)
 
 
 def _sp_crm_context(p: Dict[str, Any]) -> Any:
@@ -754,60 +758,29 @@ def _sp_order_cancel(p: Dict[str, Any]) -> Any:
     from app.core import voice_support
     params = dict(p or {})
 
-    # A cancellation approved by a named executive is STAFF authority, and the
-    # approval row already holds both things that authority requires: who
-    # decided, and why. Minting the grant here is what makes the approval queue
-    # -- the staff surface that already exists -- actually able to cancel.
-    #
-    # A policy-executed action is deliberately NOT staff authority. `decided_by`
-    # reads 'policy:<owner>' when a standing policy ran the action with no human
-    # in the loop, and treating that as a human decision would hand an automated
-    # path the accountability of a person who never saw it.
+    # An approval becomes STAFF authority only through the database, and only when
+    # the database owner has released that approval. An executive's decision alone
+    # is not enough: until Stage 2 the application's login could record one that
+    # nobody made (S1-R18). The order and the reason come from the released
+    # approval, not from this call. A policy decision is never staff authority.
     if not params.get("verification_id") and params.get("approval_uuid"):
-        decided_by, reason = _approval_decider(params["approval_uuid"])
-        if decided_by and not str(decided_by).startswith("policy:"):
-            granted = voice_support.grant_staff_cancellation_authority(
-                params.get("order_id"), staff_identity=str(decided_by),
-                reason=(reason or params.get("reason")
-                        or "cancellation approved without a stated reason"))
-            if not granted.get("ok"):
-                return granted
-            params.update({
-                "verification_id": granted["staff_authority_id"],
-                "verification_channel": "staff",
-                "authority_source": "staff",
-                "reason": (reason or params.get("reason")
-                           or "cancellation approved without a stated reason"),
-                "reason_detail": None})
+        granted = voice_support.staff_cancellation_authority(params["approval_uuid"])
+        if not granted.get("ok"):
+            return granted
+        if str(granted["order_id"]) != str(params.get("order_id") or "").strip().lower():
+            return {"ok": False, "error": "the released approval names another order"}
+        params.update({
+            "verification_id": granted["staff_authority_id"],
+            "verification_channel": "staff", "authority_source": "staff",
+            "reason": granted["reason"], "reason_detail": None})
 
     if not params.get("verification_id"):
         return {"ok": False, "error": "no customer authorization",
                 "reason": "an agent capability permits initiating a "
                           "cancellation; it is not evidence that the customer "
                           "authorised this one. A verification record, or an "
-                          "approval decided by a named human, is required."}
+                          "approval that the database owner released, is required."}
     return voice_support.cancel_order_sp(params)
-
-
-def _approval_decider(approval_uuid):
-    """(decided_by, decision_reason) for one approval, or (None, None).
-
-    Read here rather than passed in, because the caller must not be able to
-    name its own approver.
-    """
-    from app.core.database import get_connection
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT decided_by, decision_reason FROM action_approvals"
-                        " WHERE approval_uuid = %s::uuid", (str(approval_uuid),))
-            row = cur.fetchone()
-        return (row[0], row[1]) if row else (None, None)
-    except Exception as exc:                                       # noqa: BLE001
-        logger.warning(f"[a2a] could not read approval {approval_uuid}: {exc}")
-        return (None, None)
-    finally:
-        conn.close()
 
 
 def _sp_scoring_activate(p: Dict[str, Any]) -> Any:
@@ -1016,10 +989,11 @@ CAPABILITIES: Dict[str, Capability] = _reg(
                "send an overdue-invoice payment reminder",
                sp=_sp_email_send_payment_reminder),
     Capability("campaign.winback", "marketing", "/marketing/campaigns", "write",
-               lambda p: "launch a win-back campaign for high-churn customers",
-               "create + launch a win-back marketing campaign (segment defaults "
-               "to churn_band=high; content LLM-drafted with template fallback; "
-               "CASL-gated, drafts unless AUTOSEND). Proposed by the supervisor "
+               lambda p: "draft a win-back campaign for high-churn customers",
+               "draft a win-back marketing campaign (segment defaults to "
+               "churn_band=high; content LLM-drafted with template fallback). "
+               "It is never launched from here and sends nothing: an "
+               "administrator launches the draft. Proposed by the supervisor "
                "on churn spikes; executes on governance approval",
                sp=_sp_campaign_winback,
                params_schema=((), ('segment', 'name', 'goal', 'proposed_by'))),
@@ -1156,7 +1130,7 @@ CAPABILITIES: Dict[str, Capability] = _reg(
                "statuses (pending/processing/ready) are enforced inside the "
                "UPDATE, not by the caller, so a shipped or delivered order "
                "cannot be cancelled through this capability by anyone; "
-               "undo restores the prior status",
+               "a cancelled order is reopened only by the database owner",
                sp=_sp_order_cancel,
                params_schema=(('order_id',), ('reason', 'reason_detail', 'channel', 'verified_via', 'call_sid', 'updated_by', 'order_number',
                                              'verification_id', 'verification_channel', 'authority_source', 'approval_uuid'))),
@@ -1730,6 +1704,13 @@ async def _dispatch_inner(req: A2ARequest, cid: str,
     if cap.kind == "write" and not req.govern_bypass:
         from app.core import governance
         from app.core import governance_policy as gp
+        contained = (gp.contained_policy(req.intent, gp.policy_for(req.intent))
+                     if governance.ENABLED else gp.containment(req.intent))
+        if contained:
+            logger.warning(f"[a2a] {req.intent} NOT executed — {contained}")
+            return A2AResult(False, req.intent, cap.agent, cid,
+                             outcome=REJECTED,
+                             error=f"refused: {contained}. Nothing was dispatched.")
         if governance.ENABLED:
             # ACTIVATION (docs/governance/activation_plan.md §9–§10). The
             # decision is read from the action's POLICY ROW, never from the
@@ -1956,10 +1937,9 @@ def _close_policy_execution(req: "A2ARequest", cid: str, pol: Dict[str, Any],
                        f"finished for {req.intent}: {exc}")
     # SAMPLED_REVIEW raises a review work item for a share of executions.
     #
-    # GUARDED ON ok AND ON THE CLAIM, which the previous version was not: it
-    # ran off `aid`, and `record_preauthorized` returns None on failure, so a
-    # lost ledger row could still raise an alert whose affected_id pointed at
-    # an approval that was never written. A review item for a refused action
+    # GUARDED ON ok AND ON THE CLAIM. An earlier version was not, so a lost
+    # ledger row could still raise an alert whose affected_id pointed at an
+    # approval that was never written. A review item for a refused action
     # is worse than none -- it sends someone to look at a row that is not there.
     if not ok or pol.get("decision_mode") != "SAMPLED_REVIEW":
         return

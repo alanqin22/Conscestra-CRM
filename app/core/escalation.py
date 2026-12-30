@@ -629,6 +629,12 @@ def _notify(escalation_id: str, reason: str, priority: str, summary: str,
                     logger.debug("[escalation] no linked executives to notify")
                     return
                 who = handle if contact_known else "an unidentified visitor"
+                # A notification must point at an event (event_uuid is NOT NULL), so the event comes first.
+                about = json.dumps({"context": {"kind": "escalation", "escalation_id": escalation_id,
+                                                "priority": priority, "reason": reason}})
+                cur.execute("SELECT emit_event('governance.alert_escalated', 'alert', %s::uuid, %s::jsonb, NULL, 'escalation')",
+                            (escalation_id, about))
+                event_uuid = cur.fetchone()[0]
                 title = f"🙋 {priority.title()} escalation: a customer asked for a human"
                 body = (f"{summary or REASONS.get(reason, reason)}\n\n"
                         f"Channel: {channel or 'unknown'} · Contact: {who}\n"
@@ -639,11 +645,11 @@ def _notify(escalation_id: str, reason: str, priority: str, summary: str,
                 for owner in owners:
                     cur.execute(
                         """INSERT INTO notifications
-                             (employee_uuid, channel, status, title, body,
-                              metadata, created_at)
-                           VALUES (%(o)s::uuid, 'in_app', 'pending', %(t)s, %(b)s,
-                                   %(m)s::jsonb, now())""",
-                        {"o": owner, "t": title, "b": body,
+                             (employee_uuid, event_uuid, channel, status, title,
+                              body, metadata, created_at)
+                           VALUES (%(o)s::uuid, %(e)s, 'in_app', 'pending', %(t)s,
+                                   %(b)s, %(m)s::jsonb, now())""",
+                        {"o": owner, "e": event_uuid, "t": title, "b": body,
                          "m": json.dumps({"kind": "escalation",
                                           "source": "escalation",
                                           "escalation_id": escalation_id,
@@ -653,10 +659,9 @@ def _notify(escalation_id: str, reason: str, priority: str, summary: str,
         finally:
             conn.close()
     except Exception as exc:
-        # notifications.event_uuid is NOT NULL in some deployments — the
-        # escalation still stands, the console still shows it.
-        logger.info(f"[escalation] notification skipped (non-fatal): "
-                    f"{str(exc)[:160]}")
+        # The escalation still stands and the console still shows it, but nobody was told.
+        logger.warning(f"[escalation] notification failed (the escalation stands): "
+                       f"{str(exc)[:160]}")
 
 
 # ============================================================================

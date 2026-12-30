@@ -8,10 +8,10 @@ deterministic tier ladder — never by the LLM:
     LEVEL 0 (anyone)     KB-grounded answers. The LLM has no tools and no CRM
                          access; prompt injection can at worst produce an
                          off-script sentence.
-    OPERATOR (staff)     E.164 allowlist → live CRM through the in-process
-                         orchestrator, on a READ-ONLY channel (every SP runs
-                         in a PostgreSQL read-only transaction — the same
-                         guarantee as the SMS operator tier).
+    (There is no staff tier. A former OPERATOR tier gave live CRM access to a
+    caller-ID allowlist; caller ID is spoofable, so it was removed, finding
+    NEW-02. VOICE_OPERATOR_NUMBERS is retired and refused at deployed start if
+    it holds a value.)
     CUSTOMER (verified)  caller ID is spoofable, so identity is proven by
                          POSSESSION: a one-time code is texted to the phone
                          number ON FILE and entered by keypad (DTMF — the
@@ -50,9 +50,6 @@ and hangs up.
 
 CONFIG (env)
   VOICE_SUPPORT_ENABLED    0     the support line on/off
-  VOICE_OPERATOR_NUMBERS   ''    staff E.164 allowlist for the operator tier
-                                 (falls back to SMS_OPERATOR_NUMBERS; blank =
-                                 nobody — fail-closed)
   VOICE_OTP_TTL            300   seconds a texted code stays valid
   VOICE_OTP_ATTEMPTS       3     wrong codes before lockout
   VOICE_SUPPORT_MAX_TURNS  30    hard stop per call
@@ -101,32 +98,6 @@ _SESSION_TTL = 1800          # seconds
 _MAX_MSG = 500               # chars of speech considered per turn
 
 _CALLS: Dict[str, Dict[str, Any]] = {}
-
-
-def _operator_numbers() -> set:
-    """Staff numbers allowed on the live-CRM operator tier. Read per call so
-    an env fix applies without a restart; blank can never widen to everyone.
-
-    BLANK means "not configured for voice — reuse the SMS list", which is the
-    convenient default but leaves no way to say "nobody is a voice operator"
-    while keeping SMS operators. That gap forced a nonsense workaround: naming
-    a fake phone number nobody calls from, purely to stop a real one matching.
-    'none' says it directly."""
-    from app.core.telephony import normalize_phone
-    raw = os.getenv("VOICE_OPERATOR_NUMBERS", "").strip()
-    if raw.lower() in ("none", "off", "-"):
-        return set()                      # explicitly: no operator tier by phone
-    raw = raw or os.getenv("SMS_OPERATOR_NUMBERS", "")
-    out = set()
-    for part in raw.split(","):
-        n = normalize_phone(part.strip())
-        if n:
-            out.add(n)
-    return out
-
-
-def _is_operator(sender_e164: Optional[str]) -> bool:
-    return bool(sender_e164) and sender_e164 in _operator_numbers()
 
 
 # ============================================================================
@@ -1309,102 +1280,6 @@ def _kb_answer(sess: Dict[str, Any], heard: str,
 
 
 # ============================================================================
-# OPERATOR TIER — live CRM, read-only channel (voice port of the SMS tier)
-# ============================================================================
-
-async def _operator_answer(sess: Dict[str, Any], heard: str) -> str:
-    from app.agents.orchestrator.router import _call_agent
-    from app.core.intent_router import aroute
-    from app.core.write_guard import WritePermissionError, set_readonly_channel
-
-    set_readonly_channel("voice")
-    # Same mishearing, different tier. Staff say the product name more often
-    # than customers do, and this tier routes to a module agent rather than
-    # the KB — a request for "Concentra's overdue invoices" is one unfamiliar
-    # token away from being routed on a word that means nothing here.
-    heard = normalise_brand(heard)
-    # Bare follow-ups ("yes", "the second one") stay with the agent this call
-    # was last talking to — same stickiness as the SMS operator tier.
-    from app.core.telephony import _SMS_FOLLOWUP_RE
-    if _SMS_FOLLOWUP_RE.match(heard or "") and sess.get("last_agent"):
-        path = sess["last_agent"]
-    else:
-        decision = await aroute(heard)
-        # ── Knowledge questions do not belong to any record agent ───────────
-        # This tier routed EVERY question into the CRM, so "what is our return
-        # and refund policy" was handed to the activities agent and came back
-        # as accounts-receivable exposure — confidently, and after 26 seconds
-        # of stored-procedure work. Staff ask published-policy questions at
-        # least as often as customers do, and the KB is where those answers
-        # live.
-        #
-        # The router already tells us when it is guessing: `via == "keyword"`
-        # means the LLM would not name an agent above INTENT_LLM_MIN and we
-        # fell back to word matching. Use its own hedge as the trigger rather
-        # than inventing a second classifier, and only spend the retrieval
-        # when it fires — a confident CRM route is untouched and unslowed.
-        if decision.via == "keyword":
-            from app.core import knowledge
-            hits = await asyncio.to_thread(knowledge.retrieve, "", heard, None)
-            if hits:
-                logger.info(f"[voice] operator asked a knowledge question "
-                            f"(router hedged) — answering from the KB: "
-                            f"{heard[:60]!r}")
-                return await asyncio.to_thread(_kb_answer, sess, heard, None)
-        path = decision.endpoint
-        sess["last_agent"] = path
-    logger.info(f"[voice] operator call from {sess['from']} → {path}")
-    try:
-        data = await _call_agent(path, heard, f"voice-{sess['from']}")
-    except WritePermissionError:
-        return ("I can look things up by phone, but I can't create, edit or "
-                "delete records here — use the web app for changes.")
-
-    mode = str(data.get("mode") or (data.get("rawParams") or {}).get("mode") or "")
-    if mode.startswith("show_") and mode.endswith("_form"):
-        return ("I can look things up by phone, but creating or editing "
-                "records needs the web app.")
-    raw = str(data.get("output") or "").strip()
-    if not raw:
-        detail = str(data.get("detail") or "").strip()
-        if "read-only" in detail.lower():
-            return ("I can look things up by phone, but I can't create, edit "
-                    "or delete records here — use the web app for changes.")
-        # The CRM had nothing, but the question may not have been a CRM
-        # question at all. This tier routes STRAIGHT to the record agents and
-        # never consulted the knowledge base, so an operator asking "what's our
-        # return policy" — a question every other tier answers — got "nothing
-        # came back". Staff know less about the published policies than
-        # customers do, not more, so falling back to the KB here is the
-        # obvious behaviour, not a special case.
-        logger.info(f"[voice] operator question had no CRM answer — trying the "
-                    f"knowledge base: {heard[:60]!r}")
-        return await asyncio.to_thread(_kb_answer, sess, heard, None)
-    if raw.lstrip().startswith("### ERROR") or "Validation failed for sp_" in raw:
-        logger.warning(f"[voice] agent error for {sess['from']}: {raw[:200]}")
-        return ("That didn't come back cleanly — try asking with a name, for "
-                "example: show the latest order for David Chen.")
-    try:
-        from app.core.graph_utils import _get_llm
-        resp = await asyncio.to_thread(_get_llm(tier="lite").invoke, [
-            {"role": "system", "content":
-                "Condense this CRM answer so it can be SPOKEN to an "
-                "authorized internal operator on a phone call. Under 90 "
-                "words, plain conversational text — no markdown, tables, "
-                "links or symbols. Keep names, amounts, dates and statuses "
-                "EXACT; never invent a detail that isn't there. Lead with "
-                "the answer itself."},
-            {"role": "user", "content": f"Question: {heard[:200]}\n\n"
-                                        f"CRM answer:\n{raw[:3000]}\n\nSpoken:"},
-        ])
-        text = (resp.content if hasattr(resp, "content") else str(resp)).strip()
-        return text[:700] if text else re.sub(r"[#*_`|]", " ", raw)[:400]
-    except Exception as exc:
-        logger.warning(f"[voice] operator condense failed: {exc}")
-        return re.sub(r"[#*_`|]", " ", raw)[:400]
-
-
-# ============================================================================
 # VERIFICATION — possession of the number ON FILE (OTP by SMS, entered DTMF)
 # ============================================================================
 
@@ -2077,8 +1952,8 @@ def undo_profile_update(ap: Dict[str, Any]) -> Dict[str, Any]:
 #   someone whose name, address and email the caller could not already state.
 
 def cancel_enabled() -> bool:
-    """Read PER CALL, not at import, for the same reason `_operator_numbers()`
-    is: an env fix should apply without a restart, and — more importantly here —
+    """Read PER CALL, not at import: an env fix should apply without a
+    restart, and — more importantly here —
     a ROLLBACK should take effect immediately.
 
     This flag is coupled to a knowledge-base article. While it is on, the KB
@@ -2919,85 +2794,38 @@ def _verify_identity(spoken: Dict[str, str],
 
 # ── The write ───────────────────────────────────────────────────────────────
 
-def grant_staff_cancellation_authority(order_id, staff_identity, reason,
-                                       reason_detail=None, ttl_seconds=900,
-                                       operation="cancel"):
-    """Record a named human's decision to cancel an order, durably.
+def staff_cancellation_authority(approval_uuid) -> Dict[str, Any]:
+    """Ask the database for the staff authority that an approval carries.
 
-    Staff cancellation is a legitimate business operation and is NOT customer
-    authorisation. It is modelled here explicitly rather than permitted by
-    exemption: the grant is order-bound, proposition-bound, time-limited,
-    single-use, and passes the same database transition guard every other
-    channel passes. "Internal" does not mean the authority boundary stops
-    applying.
-
-    Both the identity and the reason are required by a database constraint
-    rather than by convention, because a cancellation with no named human and
-    no stated reason is not accountable to anyone afterwards.
-
-    Note on placement: this sits beside cancel_order_sp because that is where
-    the guarded write lives. That the shared cancellation write lives in the
-    voice module at all is a pre-existing architectural wart, recorded rather
-    than compounded silently.
+    The application cannot write one. The database issues it only while the
+    order.cancel approval is executing under a current release by the database
+    owner, once per approval and for a few minutes, for the order and the reason
+    in the released approval (cancellation_independent_proof.sql, S1-R18). An
+    executive's decision alone is not enough: until Stage 2 the application's
+    login could record one that nobody made.
     """
-    if not (staff_identity or "").strip():
-        return {"ok": False, "error": "an authenticated staff identity is required"}
-    if not (reason or "").strip():
-        return {"ok": False, "error": "a cancellation reason is required"}
-
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(
-                "INSERT INTO order_cancel_staff_authority "
-                "  (order_id, staff_identity, reason, reason_detail, "
-                "   proposition_hash, expires_at, operation) "
-                "VALUES (%(id)s::uuid, %(who)s, %(why)s, %(detail)s, "
-                "        fn_cancellation_proposition(%(id)s::uuid, 'staff', "
-                "                                    %(why)s, %(detail)s, "
-                "                                    %(op)s), "
-                "        now() + make_interval(secs => %(ttl)s), %(op)s) "
-                "RETURNING staff_authority_id::text",
-                {"id": str(order_id), "who": staff_identity.strip(),
-                 "why": reason.strip(), "detail": reason_detail,
-                 "ttl": ttl_seconds, "op": operation})
-            row = cur.fetchone()
+            cur.execute("SELECT status, staff_authority_id::text, order_id::text, reason "
+                        "  FROM public.fn_cancel_staff_grant(%s::uuid)", (str(approval_uuid),))
+            got = dict(cur.fetchone() or {})
         conn.commit()
-        return {"ok": True, "staff_authority_id": row["staff_authority_id"]}
-    except psycopg2.errors.UndefinedTable:
+    except psycopg2.errors.UndefinedFunction:
         conn.rollback()
         return {"ok": False, "error": "cancellation authority is not installed "
                                       "on this database"}
     except Exception as exc:                                       # noqa: BLE001
         conn.rollback()
-        logger.error("[staff-cancel] could not record authority: %s", exc)
-        return {"ok": False, "error": "could not record cancellation authority"}
+        logger.error("[staff-cancel] could not obtain authority: %s", exc)
+        return {"ok": False, "error": "could not obtain cancellation authority"}
     finally:
         conn.close()
-
-
-def staff_cancel_order(order_id, staff_identity, reason, reason_detail=None):
-    """The governed staff cancellation: record authority, then cancel.
-
-    This is the only staff route to a cancellation. A staff member reaching
-    sp_orders in update mode, or issuing direct DML, does not acquire authority
-    by doing so -- the database refuses the transition either way.
-    """
-    granted = grant_staff_cancellation_authority(
-        order_id, staff_identity, reason, reason_detail)
-    if not granted.get("ok"):
-        return granted
-
-    return cancel_order_sp({
-        "order_id": order_id,
-        "verified_via": "staff",
-        "verification_id": granted["staff_authority_id"],
-        "verification_channel": "staff",
-        "authority_source": "staff",
-        "reason": reason.strip(),
-        "reason_detail": reason_detail,
-        "channel": "staff",
-        "updated_by": None})
+    if got.get("status") != "ok":
+        return {"ok": False, "error": "a staff cancellation needs the database "
+                                      "owner's release of this approval",
+                "verdict": got.get("status")}
+    return {"ok": True, **got}
 
 
 def cancel_order_sp(p: Dict[str, Any]) -> Dict[str, Any]:
@@ -3137,62 +2965,11 @@ def cancel_order_sp(p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def undo_order_cancel(ap: Dict[str, Any]) -> Dict[str, Any]:
-    """Restore the status the cancellation replaced. Guarded in the same shape
-    as the forward write: it will only move a row that is still 'cancelled', so
-    an undo cannot stomp a status someone else has since set."""
-    params = ap.get("params") or {}
-    order_id = params.get("order_id")
-    prior = (params.get("prior_status") or "").strip().lower()
-    if not order_id or prior not in CANCELLABLE_STATUSES:
-        return {"ok": False,
-                "error": "no restorable prior status recorded on the approval"}
-    # REVERSING A CANCELLATION IS ITS OWN OPERATION, and it needs its own
-    # authority. Undo is a legitimate reversal, so it obtains a grant rather
-    # than being exempted from the guard: an exemption for the one path that is
-    # supposed to be legitimate would leave the guard protecting nothing it
-    # could not already reach.
-    #
-    # The decider is the human who approved the original action. Undo is
-    # reachable only through POST /governance/undo/{approval_uuid}, so there is
-    # always an approval and always a decider.
-    who = (ap.get("decided_by") or "").strip() or "governance:undo"
-    granted = grant_staff_cancellation_authority(
-        order_id, staff_identity=who,
-        reason="undo of an approved cancellation",
-        reason_detail=None, operation="reverse")
-    if not granted.get("ok"):
-        return granted
-
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT fn_authorize_reversal(%(id)s::uuid, %(ev)s::uuid,"
-                "  'undo of an approved cancellation', NULL)",
-                {"id": str(order_id), "ev": granted["staff_authority_id"]})
-            verdict = cur.fetchone()[0]
-            if verdict != "AUTHORIZED":
-                conn.rollback()
-                return {"ok": False, "error": "reversal not authorized",
-                        "verdict": verdict}
-            cur.execute(
-                """UPDATE orders
-                      SET status = %(s)s, updated_at = now()
-                    WHERE order_id = %(id)s::uuid
-                      AND LOWER(TRIM(status)) = 'cancelled'
-                RETURNING order_number""",
-                {"s": prior, "id": str(order_id)})
-            row = cur.fetchone()
-        conn.commit()
-        if not row:
-            return {"ok": False,
-                    "error": "order is no longer 'cancelled' — not undone"}
-        return {"ok": True, "order_number": row[0], "restored_to": prior}
-    except Exception as exc:                              # noqa: BLE001
-        conn.rollback()
-        return {"ok": False, "error": str(exc)[:200]}
-    finally:
-        conn.close()
+    """Not available. Reopening a cancelled order needs a staff authority, and
+    the application's login cannot write one (S1-R18). The database owner makes
+    the change directly until Stage 2 gives undo its own authorization."""
+    return {"ok": False, "refused": "undo_unavailable",
+            "error": "a cancelled order is reopened by the database owner"}
 
 
 # ── Telling a human ─────────────────────────────────────────────────────────
@@ -3442,77 +3219,11 @@ def _cancel_authorize(sess: Dict[str, Any]) -> Tuple[str, str]:
     return _cancel_send_otp(sess)
 
 
-def _record_cancel_verification(order_id, code, reason=None,
-                                reason_detail=None, destination=None,
-                                contact_id=None):
-    """Write the durable verification row a voice cancellation is authorised by.
-
-    The same table the web channel uses, so there is one authoritative record
-    type for customer cancellation authority rather than one per channel.
-    `channel` is 'voice', which the authority function checks against the
-    channel the cancellation is executed through.
-
-    The destination is recorded in `recipient_destination`, not in
-    `recipient_email`: for this channel it is a phone number, and a column whose
-    name says email must not hold one. `recipient_contact_id` records the
-    canonical contact the destination was taken from, so an auditor can
-    establish that the challenge went to the authoritative number for the order
-    rather than to anything the caller supplied.
-    """
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO order_cancel_verifications "
-                "  (order_id, code_hash, channel, expires_at, attempts, "
-                "   reason, reason_detail, recipient_destination, "
-                "   recipient_contact_id) "
-                "VALUES (%s::uuid, %s, 'voice', now() + make_interval(secs => %s), "
-                "        0, %s, %s, %s, %s::uuid) "
-                "RETURNING verification_id::text",
-                (str(order_id), _hash_code(code), OTP_TTL, reason, reason_detail,
-                 destination, contact_id))
-            vid = cur.fetchone()[0]
-        conn.commit()
-        return vid
-    except Exception as exc:                                       # noqa: BLE001
-        conn.rollback()
-        logger.error("[voice] could not record cancellation verification: %s", exc)
-        return None
-    finally:
-        conn.close()
-
-
-def _consume_cancel_verification(verification_id, result):
-    """Close the verification exactly once.
-
-    `consumed_at IS NULL` is in the predicate rather than checked beforehand, so
-    two keypad submissions racing cannot both consume the same code.
-    """
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE order_cancel_verifications "
-                "   SET consumed_at = now(), consumed_result = %s "
-                " WHERE verification_id = %s::uuid AND consumed_at IS NULL",
-                (result, str(verification_id)))
-            took = cur.rowcount
-        conn.commit()
-        return took == 1
-    except Exception as exc:                                       # noqa: BLE001
-        conn.rollback()
-        logger.error("[voice] could not close cancellation verification: %s", exc)
-        return False
-    finally:
-        conn.close()
-
-
 def _cancel_send_otp(sess: Dict[str, Any]) -> Tuple[str, str]:
     """Possession check. The code goes to the number ON THE ORDER'S CONTACT —
     never to the number the caller is speaking from, and never to one they
     supply. A borrowed or spoofed handset therefore gains nothing."""
-    from app.core import telephony
+    from app.core import cancel_verifier, telephony
 
     c = sess["cancel"]
     order = c["order"]
@@ -3533,41 +3244,37 @@ def _cancel_send_otp(sess: Dict[str, Any]) -> Tuple[str, str]:
                                   "migration is reported distinctly)",
                             order.get("order_number"))
 
-    code = f"{secrets.randbelow(1000000):06d}"
+    # DURABLE EVIDENCE, NOT SESSION MEMORY, AND NOT WRITTEN HERE. The database
+    # takes the number from the order's contact, makes the code and keeps its
+    # hash; this process only delivers it (cancel_verifier.py). The record is
+    # what authorises the cancellation. The session entry below is only
+    # conversational state.
+    try:
+        got = cancel_verifier.issue(order.get("order_id"), "voice",
+                                    c.get("reason"), c.get("reason_detail"))
+    except cancel_verifier.Unavailable as exc:
+        logger.error(f"[voice] no cancellation code can be issued: {exc}")
+        got = {"status": "verification_unavailable"}
+    if got.get("status") != "ok":
+        return _cancel_fail(sess, f"the database issued no cancellation code: "
+                                  f"{got.get('status')}",
+                            order.get("order_number"),
+                            reason="order_cancel_unverifiable")
+
     res = telephony.send_sms(
-        phone,
-        f"Conscestra: your order cancellation code is {code}. It expires in "
-        f"5 minutes. If you did not request this, ignore it and call us.",
+        got["destination"],
+        f"Conscestra: your order cancellation code is {got['code']}. It expires "
+        f"in 5 minutes. If you did not request this, ignore it and call us.",
         account_id=order.get("account_id"), sent_by="voice-support-cancel",
         transactional=True)
     if not res.get("sent"):
         logger.warning(f"[voice] cancellation OTP send failed: {res.get('error')}")
+        cancel_verifier.abandon(got["verification_id"])
         return _cancel_fail(sess, f"OTP could not be sent: {res.get('error')}",
                             order.get("order_number"),
                             reason="order_cancel_unverifiable")
 
-    # DURABLE EVIDENCE, NOT SESSION MEMORY. The session survives one call in
-    # one worker process; it is not readable afterwards, is not shared across
-    # workers and does not survive a restart. A cancellation authorised against
-    # it therefore cannot be corroborated later, which is why nine voice
-    # cancellations exist in the corpus and none can be evidenced. The row
-    # below is the authority; the session entry that follows is conversational
-    # state only.
-    verification_id = _record_cancel_verification(
-        order_id=order.get("order_id"), code=code,
-        reason=c.get("reason"), reason_detail=c.get("reason_detail"),
-        # `phone` is the number ON THE ORDER'S CONTACT, resolved above -- never
-        # the number the caller is speaking from and never one they supply.
-        destination=phone, contact_id=order.get("contact_id"))
-    if not verification_id:
-        return _cancel_fail(sess, "the cancellation verification record could "
-                                  "not be written, so no authority can be "
-                                  "established for this cancellation",
-                            order.get("order_number"),
-                            reason="order_cancel_unverifiable")
-
-    c["verify"] = {"hash": _hash_code(code), "expires": time.time() + OTP_TTL,
-                   "attempts": 0, "verification_id": verification_id}
+    c["verify"] = {"verification_id": got["verification_id"]}
     c["state"] = "awaiting_otp"
     logger.info(f"[voice] cancellation OTP sent for order "
                 f"{order.get('order_number')}")
@@ -3733,31 +3440,33 @@ async def _cancel_check_code(sess: Dict[str, Any],
     c = sess.get("cancel") or {}
     v = c.get("verify") or {}
     order = c.get("order") or {}
-    if not v.get("hash"):
+    if not v.get("verification_id"):
         sess["cancel"] = None
         return _line("cx_restart", _lang_of(sess)), "speech"
 
-    if time.time() > v["expires"]:
+    # The database compares the code, counts the attempts and closes the record.
+    # Its answer is what authorises the write -- not a belief held here.
+    from app.core import cancel_verifier
+    try:
+        got = await asyncio.to_thread(cancel_verifier.confirm,
+                                      order.get("order_id"), "voice", digits)
+    except cancel_verifier.Unavailable as exc:
+        logger.error(f"[voice] cancellation code check failed: {exc}")
+        got = {"status": "verification_unavailable"}
+    status = got.get("status")
+    if status == "wrong_code":
+        return _line("cx_bad_code", _lang_of(sess)), "digits"
+    if status == "locked_out":
+        return _cancel_fail(sess, "3 incorrect verification codes — locked out",
+                            order.get("order_number"),
+                            reason="order_cancel_lockout")
+    if status == "expired":
         return _cancel_fail(sess, "verification code expired",
                             order.get("order_number"))
-
-    if not _hmac.compare_digest(_hash_code(digits), v["hash"]):
-        v["attempts"] += 1
-        if v["attempts"] >= OTP_ATTEMPTS:
-            return _cancel_fail(sess, f"{OTP_ATTEMPTS} incorrect verification "
-                                      f"codes — locked out",
-                                order.get("order_number"),
-                                reason="order_cancel_lockout")
-        return _line("cx_bad_code", _lang_of(sess)), "digits"
-
-    # Verified by possession AND by all three record factors. The durable row
-    # is closed here, under a predicate, and its identity is what authorises the
-    # write -- not the fact that this function believes the code was right.
-    vid = v.get("verification_id")
-    if not vid or not _consume_cancel_verification(vid, "verified"):
-        return _cancel_fail(sess, "the verification record could not be closed, "
-                                  "so this cancellation has no corroborated "
-                                  "authority",
+    vid = got.get("verification_id")
+    if status != "ok" or vid != v["verification_id"]:
+        return _cancel_fail(sess, f"the database did not confirm this code: "
+                                  f"{status}",
                             order.get("order_number"),
                             reason="order_cancel_unverifiable")
 
@@ -3797,6 +3506,28 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
                          num, priority="high")
         return _line("cx_unexpected", lang).format(num=num), "speech"
 
+    # ---- the claim. The standing policy must permit this and the execution must be
+    #      on record before the order is touched; otherwise a person takes over.
+    from app.core import governance
+    claim = await asyncio.to_thread(
+        governance.claim_policy_execution,
+        "order.cancel", "voice-support", _CANCEL_POLICY,
+        {"order_id": str(order.get("order_id")),
+         "order_number": order.get("order_number"),
+         # As looked up on this call. The status actually replaced is read under
+         # the row lock and recorded in the result.
+         "prior_status": order.get("status"),
+         "verified_via": auth.get("verified_via"),
+         "call_sid": sess.get("call_sid"),
+         "from_masked": (sess.get("from") or "")[-4:]},
+        entity_type="order", entity_id=str(order.get("order_id")))
+    if claim is None:
+        _escalate_cancel(sess, "order_cancel_not_authorised",
+                         "the caller verified, but the standing policy did not "
+                         "authorise this cancellation, or it could not be recorded",
+                         num, priority="high")
+        return _line("cx_unexpected", lang).format(num=num), "speech"
+
     # ---- the write
     result = await asyncio.to_thread(cancel_order_sp, {
         "order_id": order.get("order_id"),
@@ -3813,32 +3544,22 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
     if not result.get("ok"):
         # The order moved between the lookup and the write, or the database was
         # unreachable. Either way the agent must NOT say 'cancelled'.
+        await asyncio.to_thread(
+            governance.finish_policy_execution, claim, "order.cancel",
+            {"error": result.get("reason") or result.get("error"),
+             "prior_status": result.get("prior_status")}, False)
         _escalate_cancel(sess, "order_cancel_race",
                          f"guarded UPDATE affected no rows: "
                          f"{result.get('reason') or result.get('error')}",
                          num, priority="high")
         return _line("cx_race", lang), "speech"
 
-    # ---- audit ledger (pre-authorized, terminal). Never blocks the customer.
-    approval_uuid = None
-    try:
-        from app.core import governance
-        approval_uuid = await asyncio.to_thread(
-            governance.record_preauthorized,
-            "order.cancel", "voice-support", _CANCEL_POLICY,
-            {"order_id": result["order_id"],
-             "order_number": result["order_number"],
-             "prior_status": result.get("prior_status"),
-             "verified_via": auth.get("verified_via"),
-             "call_sid": sess.get("call_sid"),
-             "from_masked": (sess.get("from") or "")[-4:]},
-            {"ok": True, "order_number": result["order_number"],
-             "cancelled_at": str(result.get("cancelled_at")),
-             "prior_status": result.get("prior_status")},
-            entity_type="order", entity_id=result["order_id"],
-            performed_at=result.get("cancelled_at"))
-    except Exception as exc:                              # noqa: BLE001
-        logger.error(f"[voice] cancellation ledger write failed: {exc}")
+    approval_uuid = claim["approval_uuid"]
+    await asyncio.to_thread(
+        governance.finish_policy_execution, claim, "order.cancel",
+        {"order_number": result["order_number"],
+         "cancelled_at": str(result.get("cancelled_at")),
+         "prior_status": result.get("prior_status")}, True)
 
     # ---- the confirmation email. Reached ONLY because the UPDATE returned a
     #      row. The state we read back is what the provider actually said.
@@ -3848,7 +3569,7 @@ async def _execute_cancellation(sess: Dict[str, Any]) -> Tuple[str, str]:
     # ---- tell a human, whatever happened to the email
     _notify_employee_of_cancellation(order, result, auth.get("verified_via") or "",
                                      email_state, email_detail,
-                                     approval_uuid or "", sess.get("call_sid") or "")
+                                     approval_uuid, sess.get("call_sid") or "")
 
     if email_state != "accepted":
         _escalate_cancel(sess, "order_cancel_email_failed",
@@ -3941,8 +3662,6 @@ def open_call(call_sid: str, from_number: str) -> Dict[str, Any]:
     emitting the event twice."""
     sess = _session(call_sid, from_number)
     sess["from"] = from_number
-    if _is_operator(from_number):
-        sess["tier"] = "operator"
     _emit_call_received(from_number, call_sid)
     logger.info(f"[voice] inbound support call from {from_number or '?'} "
                 f"(tier {sess['tier']})")
@@ -4048,9 +3767,7 @@ async def take_turn(call_sid: str, heard: str) -> Tuple[str, str]:
         _close_call(sess, "caller ended the conversation")
         return bye, "hangup"
 
-    if sess["tier"] == "operator":
-        reply = await _operator_answer(sess, heard)   # internal line: English
-    elif sess["tier"] == "customer":
+    if sess["tier"] == "customer":
         reply = await _customer_answer(sess, heard)
     elif _WANTS_ACCOUNT_RE.search(heard):
         sess["pending_question"] = heard
@@ -4374,7 +4091,7 @@ def voice_support_status():
 
     return {"enabled": ENABLED, "otp_ttl_seconds": OTP_TTL,
             "otp_attempts": OTP_ATTEMPTS, "max_turns": MAX_TURNS,
-            "operator_numbers": len(_operator_numbers()),
+            "operator_tier": "removed",
             "active_calls": len(_CALLS),
             "order_cancellation": {
                 "enabled": cancel_enabled(),

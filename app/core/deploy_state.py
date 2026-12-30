@@ -268,6 +268,139 @@ REQUIRED_MIGRATIONS: List[str] = [
     # history does not support that: the file was authored on 2026-09-13,
     # sixteen days after the triggers were created, and it declares no object
     # the convergence migration does not already own.
+
+    # ── ZI-F1 (CRITICAL), password sign-in fails closed on a missing hash.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 04:33:47 UTC by the owner,
+    #    connected as postgres, through the reviewed apply tool (zif1_apply.py
+    #    sha256 b438fa74...). The function replacement, the CHECK constraint
+    #    and the ledger row were committed in one transaction; all three carry
+    #    the same transaction id. The pre-apply backup was the 2026-12-23 04:00
+    #    UTC dump, restore-verified independently before the apply.
+    #
+    #    Verified afterwards, read-only, from the catalogs rather than from the
+    #    apply's own report: function body md5 4ce6cdfc... (was cad237d2...),
+    #    owner, SECURITY DEFINER, configuration and ACL unchanged, constraint
+    #    auth_credentials_password_has_hash present and validated with the
+    #    reviewed definition, 7 credentials of which 0 are password credentials
+    #    without a hash. A full catalog comparison with the state read before
+    #    the apply found no other difference.
+    #
+    #    UNLIKE THE OUT-OF-BAND PROMOTIONS ABOVE, production's ledger already
+    #    holds this file's row: the apply tool wrote it in migrate.py's form
+    #    (checksum b57487e7b661fbfc, the first 16 hex digits of the file's
+    #    sha256). migrate.py therefore finds it recorded and does not replay
+    #    it, and the file must not change by a single byte from here on.
+    #
+    #    _PENDING_ZI_F1_SIGNIN is left defined and unused, as the earlier
+    #    pending markers were: its statement that only throwaway databases had
+    #    run the file was true until 2026-12-23 and is kept as that record.
+    "zi_f1_signin_fail_closed.sql",
+
+    # ── ZI-F3 (HIGH), the signup conversion is owner-only.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 17:25:52 UTC by the owner,
+    #    connected as postgres, through the reviewed apply tool (zif3_apply.py
+    #    sha256 5d0a2c8c...) after a read-only verify of the same day had
+    #    classified the database as the reviewed original state (the only
+    #    non-owner role able to execute sp_convert_signup_lead was crm_app).
+    #    The pre-apply backup was the 2026-12-23 04:00 UTC dump (sha256
+    #    0ac86b97...), restore-verified before the apply. The revocation and the
+    #    ledger row were committed in one transaction.
+    #
+    #    Verified afterwards on new connections: the function's ACL is
+    #    {postgres=X/postgres}, its body, owner, SECURITY DEFINER flag and
+    #    configuration are unchanged, crm_app calling it directly is refused
+    #    with 42501, and the one-time-code registration path, run as crm_app,
+    #    still reaches it. The behavioural check ran in a transaction that was
+    #    rolled back, and no test challenge remained.
+    #
+    #    Production's ledger holds the row with checksum edd3d7c29c51011b,
+    #    migrate.py's own checksum of the file, so nothing is replayed and the
+    #    file must not change by a single byte from here on.
+    #
+    #    REVERSAL HAZARD: sql/app_role.sql grants EXECUTE ON ALL FUNCTIONS IN
+    #    SCHEMA public to crm_app. Running it again re-opens this finding. After
+    #    any re-provisioning or restore, re-apply this file and run
+    #    scripts/check_definer_boundary.py.
+    "zi_f3_convert_signup_lead_owner_only.sql",
+
+    # ── B3a, crm_app's writes on auth_credentials are limited to five columns.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 17:26:39 UTC by the owner through
+    #    the reviewed apply tool (b3a_apply.py sha256 258aeb0a...), after the
+    #    ZI-F3 apply and against the same verified backup, following a read-only
+    #    verify of the same day that classified the reviewed original state
+    #    (crm_app held SELECT, INSERT, UPDATE and DELETE on all fourteen
+    #    columns). The privilege change and the ledger row were committed in
+    #    one transaction.
+    #
+    #    Verified afterwards on new connections: crm_app holds SELECT on the
+    #    table and UPDATE on access_role, account_id, contact_id, is_active and
+    #    lead_id only. As crm_app, an UPDATE of each of the nine other columns,
+    #    an INSERT and a DELETE were refused with 42501, and an UPDATE of each
+    #    of the five and a read succeeded; every statement carried WHERE false
+    #    and the transaction was rolled back. The deployed application's direct
+    #    credential writes (access_role and is_active) are within the five.
+    #
+    #    Production's ledger holds the row with checksum 22b53a1807cae947.
+    #
+    #    NOT TOUCHED, AND OPEN (B3a-F01, B3a-F02): auth_owner also holds INSERT,
+    #    UPDATE and DELETE on the table (observed 2026-12-23: LOGIN, no
+    #    password, no session), and crm_readonly can read the hash columns.
+    #    B3a-F01 was closed later the same day by b3a_f01_auth_owner_retire.sql
+    #    (below); B3a-F02 remains open.
+    #
+    #    REVERSAL HAZARD: sql/app_role.sql grants SELECT, INSERT, UPDATE and
+    #    DELETE ON ALL TABLES IN SCHEMA public to crm_app. Running it again
+    #    re-opens B3a. After any re-provisioning or restore, re-apply this file
+    #    and run scripts/check_credential_write_scope.py.
+    "b3a_auth_credentials_app_write_scope.sql",
+
+    # ── B3a-F01, the unused auth_owner and auth_service roles are retired.
+    #    PROMOTED 2026-12-23, after production executed it and it was verified
+    #    there directly.
+    #
+    #    Applied to Railway on 2026-12-23 at 19:04:58 UTC by the owner,
+    #    connected as postgres, through the reviewed apply tool (f01_apply.py
+    #    sha256 3eb14537...), after a read-only verify by the same tool version
+    #    at 19:01 UTC had classified the reviewed original state: both roles
+    #    could log in (no password, no session, owning nothing) and auth_owner
+    #    held SELECT, INSERT, UPDATE and DELETE on auth_credentials and
+    #    password_reset_tokens. The pre-apply backup was the 2026-12-23 04:00
+    #    UTC dump (sha256 0ac86b97...), restore-verified. The revocation, both
+    #    ALTER ROLE ... NOLOGIN statements and the ledger row were committed in
+    #    one transaction.
+    #
+    #    Verified afterwards on new connections: both roles are NOLOGIN;
+    #    auth_owner holds no table or column privilege on either table; every
+    #    grant of every other role on the two tables (28, none to PUBLIC) is
+    #    identical before and after; acting as auth_owner, INSERT, UPDATE and
+    #    DELETE on each table and a read of each were refused, in a transaction
+    #    that was rolled back. A separate complete run at 19:06 UTC repeated
+    #    the behavioural check with the same result.
+    #
+    #    Production's ledger holds the row with checksum b74d0fe99872cb11.
+    #
+    #    ROLE ATTRIBUTES ARE CLUSTER-WIDE: NOLOGIN applies to every database on
+    #    the server. A role that does not exist is not an error; a database
+    #    built from the baseline on a cluster without these roles carries the
+    #    ledger row and nothing else.
+    #
+    #    REVERSAL HAZARD: sp/sp_auth.sql grants auth_owner SELECT, INSERT,
+    #    UPDATE and DELETE on both tables every time it runs, and creates both
+    #    roles WITH LOGIN where they do not exist (a new cluster, or a restore
+    #    onto one). Either re-opens B3a-F01. After any re-provisioning or
+    #    restore, re-apply this file and run
+    #    scripts/check_credential_write_scope.py, which reports a restored login
+    #    and a restored write separately.
+    "b3a_f01_auth_owner_retire.sql",
 ]
 
 
@@ -1899,6 +2032,9 @@ _CATCHUP = (
 # filename -> why it is NOT a governed migration. Reasons beginning REVIEW are
 # open questions for a human, not settled answers.
 _APPLIED_APP_DEFINER_FUNCTION_GRANTS = (
+    "REVISED 2026-12-23 (ZI-F3): the file no longer grants "
+    "sp_convert_signup_lead, so it now names nineteen functions. The text "
+    "below describes the 2026-10-20 application of the earlier file. "
     "APPLIED TO PRODUCTION (`railway`) on 2026-10-20 01:12:55 UTC, with a "
     "schema_migrations row, because it was applied through migrate.py while "
     "it was briefly declared governed. It is out-of-band now and migrate "
@@ -1918,6 +2054,12 @@ _APPLIED_APP_DEFINER_FUNCTION_GRANTS = (
 )
 
 _APPLIED_DEFINER_PUBLIC_EXECUTE_BOUNDARY = (
+    "REVISED 2026-12-23 (ZI-F3): sp_convert_signup_lead is owner-only. It is "
+    "still closed to PUBLIC, it is exempt from the application-grant checks, "
+    "and crm_app holding EXECUTE on it stops the file. On a restored database "
+    "the sequence is auth_otp_trust_boundary.sql, app_definer_function_grants.sql, "
+    "this file, then zi_f3_convert_signup_lead_owner_only.sql. The text below "
+    "describes the 2026-10-20 application of the earlier file. "
     "APPLIED TO PRODUCTION (`railway`) on 2026-10-20 01:12:55 UTC, with a "
     "schema_migrations row, for the same reason as its grant pair. "
     "VERIFIED ON THE OBJECTS, not on the row, on 2026-10-24: of the "
@@ -2074,6 +2216,104 @@ _APPLIED_DEFINER_SEARCHPATH_TEMP_DEMOTION = (
     "its sentence that no database had the artifact was true until the "
     "execution and is kept as the record of that rather than rewritten.")
 
+# ZI-F1 (CRITICAL). Same lifecycle marker; NOT a claim that production has run it.
+_PENDING_ZI_F1_SIGNIN = (
+    "PENDING DEPLOYMENT -- authored 2026-12-22 and applied only to throwaway "
+    "test databases. sp_signin_multi_table accepted ANY password for a "
+    "password credential with a NULL hash (crypt() of NULL is NULL, and NULL "
+    "IS DISTINCT FROM NULL is false). This file adds the one missing condition "
+    "and a CHECK constraint so such a credential cannot exist. Production was "
+    "measured read-only on 2026-12-22: live body identical to the baseline, 0 "
+    "NULL-hash password credentials. Move to REQUIRED_MIGRATIONS in the SAME "
+    "change that records its Railway application, and not before.")
+
+
+# ZI-F3 (HIGH). Same lifecycle marker; NOT a claim that production has run it.
+_PENDING_ZI_F3_CONVERT = (
+    "PENDING DEPLOYMENT -- authored 2026-12-23 and applied only to throwaway "
+    "test databases. sp_convert_signup_lead is SECURITY DEFINER owned by "
+    "postgres and crm_app could execute it directly (O-6, 2026-12-21), which "
+    "lets a caller link any credential to the contact matched by a lead's "
+    "email. Its only caller, fn_session_create_otp, runs as postgres (dump "
+    "2026-12-23 04:00:05 UTC). This file revokes EXECUTE from PUBLIC and "
+    "crm_app and checks that no role but the owner can execute it. Move to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+
+# B3a (Stage 1). Same lifecycle marker; NOT a claim that production has run it.
+_PENDING_B3A_CREDENTIAL_SCOPE = (
+    "PENDING DEPLOYMENT -- authored 2026-12-23 and applied only to throwaway "
+    "test databases. crm_app held INSERT, DELETE and UPDATE on all fourteen "
+    "columns of auth_credentials, which had no row-level security and no "
+    "enabled trigger (O-6, 2026-12-21). This file "
+    "leaves crm_app SELECT and UPDATE on access_role, is_active, account_id, "
+    "contact_id and lead_id only; every other credential write is made by a "
+    "SECURITY DEFINER function owned by postgres. Move to REQUIRED_MIGRATIONS "
+    "in the SAME change that records its Railway application, and not before.")
+
+
+_PENDING_B3A_F01_AUTH_OWNER = (
+    "PENDING DEPLOYMENT -- authored 2026-12-23 and applied only to throwaway "
+    "test databases. In production auth_owner can log in, has no password, no "
+    "session and owns nothing, yet holds INSERT, UPDATE and DELETE on "
+    "auth_credentials and writes password_reset_tokens; auth_service can log "
+    "in and is unused (read-only probe, 2026-12-23). This file revokes "
+    "auth_owner's privileges on both tables and makes both roles NOLOGIN. "
+    "Move to REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+
+_PENDING_B3B_APPROVAL_INTEGRITY = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and applied only to throwaway "
+    "test databases. In production crm_app holds SELECT, INSERT, UPDATE and "
+    "DELETE on action_approvals and both policy tables (read-only inventory, "
+    "2026-12-27), so it can record an approval nobody gave and loosen the "
+    "policy that would have required one. This file lets the application "
+    "tighten a policy and never loosen it, runs approvals through a fixed "
+    "state machine, and requires an owner release for high-risk action types. "
+    "Requires financial_approval_insert_boundary.sql, applied first. "
+    "scripts/check_approval_integrity.py verifies it. Move to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+_PENDING_TAX_EVIDENCE_POLICY = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 on the owner's decision that the "
+    "CFO is accountable for classification.record_tax_evidence, with the CEO as "
+    "escalation authority. The action has no policy row in production, so it "
+    "falls back to the default that names nobody. One additive row; it refuses "
+    "unless exactly one active, eligible CFO is on record. It relaxes nothing: "
+    "the action stays 'owner_release' in approval_execution_modes. Apply in the "
+    "same transaction as b3b_approval_integrity_boundary.sql, after it. Move it "
+    "to REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+_PENDING_CANCELLATION_INDEPENDENT_PROOF = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and applied only to throwaway "
+    "databases. Finding S1-R18: the application's login could write the "
+    "records that a cancellation is checked against. This file makes the "
+    "database write them: one-time codes through a second login, "
+    "crm_cancel_verifier, and staff authority only from an owner-released "
+    "approval. Runs after auth_otp_trust_boundary.sql and the three "
+    "cancellation files. The owner sets the login's password when it is "
+    "applied, and it must be applied again after any restore, because its key "
+    "is not in the backup. Move it to REQUIRED_MIGRATIONS in the SAME change "
+    "that records its Railway application, and not before.")
+
+_PENDING_F02A_BACKUP_SCOPE = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and rehearsed only on throwaway "
+    "databases, one of them a restore of the 2026-12-30 production dump. In "
+    "production the nightly backup and the audit tools share crm_readonly, so "
+    "the audit login can read every password verifier. "
+    "f02a_backup_principal.sql gives the backup its own login, crm_backup. "
+    "f02a_readonly_without_verifiers.sql then takes the verifier columns away "
+    "from crm_readonly, and refuses to run while crm_backup cannot log in. "
+    "Apply the second only after a nightly backup has succeeded as crm_backup. "
+    "scripts/check_backup_scope.py verifies both. Move each to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+
 OUT_OF_BAND_SQL: Dict[str, str] = {
     "account_intelligence.sql": _SCHEMA_OOB,
     "accounting_invoice_pipeline.sql": (
@@ -2098,6 +2338,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "ar_collections_settle_88pct.sql": _CORRECTION,
     "assignable_identity.sql": _SCHEMA_OOB,
     "audit_log_immutability.sql": _SCHEMA_OOB,
+    "b3b_approval_integrity_boundary.sql": _PENDING_B3B_APPROVAL_INTEGRITY,
     # E4 — the two structural guards on the membership and owner primitives
     # (one active membership per owner; one owner row per employee).
     #
@@ -2238,6 +2479,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "governance_alert_ack_and_disposition.sql": _PENDING_ALERT_DISPOSITION,
     "governance_alert_resolution_required.sql": _PENDING_ALERT_RESOLUTION_REQUIRED,
     "staff_email_ledger_owner_remind_kind.sql": _PENDING_OWNER_REMIND_KIND,
+    "governance_policy_record_tax_evidence.sql": _PENDING_TAX_EVIDENCE_POLICY,
     "governance_policy_generate_invoice.sql": _PENDING_GENERATE_INVOICE_POLICY,
     "a3_financial_state.sql": _PENDING_A3_FINANCIAL_STATE,
     "financial_approval_insert_boundary.sql": _APPLIED_LOCAL_FINANCIAL_APPROVAL_INSERT_BOUNDARY,
@@ -2258,6 +2500,8 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "synthetic_order_provenance.sql": _PENDING_SYNTHETIC_ORDER_PROVENANCE,
     "cancelled_not_invoiceable.sql": _PENDING_CANCELLED_NOT_INVOICEABLE,
     "cancellation_reversal.sql": _APPLIED_LOCAL_CANCELLATION_REVERSAL,
+    "cancellation_independent_proof.sql": (
+        _PENDING_CANCELLATION_INDEPENDENT_PROOF),
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,
@@ -2275,6 +2519,8 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "event_types_voice_learning.sql": _CORRECTION,
     "executive_intelligence.sql": _SCHEMA_OOB,
     "expire_moot_courtesy_tasks.sql": _CORRECTION,
+    "f02a_backup_principal.sql": _PENDING_F02A_BACKUP_SCOPE,
+    "f02a_readonly_without_verifiers.sql": _PENDING_F02A_BACKUP_SCOPE,
     "f915_contact_email_verified.sql": _SCHEMA_OOB,
     "f915_live_names.sql": _SCHEMA_OOB,
     "fix_all_mismatched_invoices.sql": _CORRECTION,

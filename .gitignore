@@ -73,7 +73,7 @@ target/
 .ipynb_checkpoints
 
 # pyenv
-.python-version
+# .python-version is NOT ignored: it pins the Railway (Railpack) and local runtime to 3.12.16.
 
 # celery beat schedule file
 celerybeat-schedule

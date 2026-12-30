@@ -1,0 +1,4 @@
+# RL-01a development input: production inputs plus test tools, compiled with -c requirements.txt.
+-r requirements.in
+
+pytest>=8.0

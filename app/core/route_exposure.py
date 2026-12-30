@@ -4,8 +4,8 @@ Every route object this application serves must either carry an authentication
 dependency or be declared here with the reason it does not. A route that is
 neither gated nor declared is an error, not a default.
 
-The population is every object in `app.routes`, not only the `APIRoute`
-objects. The first version of this module filtered on `isinstance(route,
+The population is every route the application serves (`served_routes`), not only
+the `APIRoute` objects. The first version of this module filtered on `isinstance(route,
 APIRoute)`, which silently excluded four Starlette `Route` objects and one
 `APIWebSocketRoute` while reporting complete coverage. A type filter is not a
 security-relevance judgement, and a WebSocket serving customer data is exactly
@@ -105,10 +105,18 @@ _GUEST_DEMO = ("Issues the shared guest demo session. It cannot require a "
                "session it issues is confined by the guest boundary to an "
                "allowlist of read routes, with AI caps.")
 
-_WEBHOOK = ("Inbound provider webhook. The sender is WhatsApp, Slack, Teams or "
-            "Telnyx, none of which can present a CRM session. Authenticity is "
-            "established by the provider's own signature or shared secret, not "
-            "by this layer.")
+_WEBHOOK = ("Inbound provider webhook. The sender is Slack, Teams or a "
+            "telephony carrier, none of which can present a CRM session. "
+            "Authenticity is established by the provider's own signature or "
+            "shared secret, not by this layer.")
+
+_REFUSED_IN_CODE = ("Refused in code: returns HTTP 410 before reading the request, "
+                    "reads no configuration and has no side effect (finding "
+                    "NEW-01; owner decision 2026-11-15, WhatsApp disabled and "
+                    "provider deferred). Re-enabling it requires new code that "
+                    "verifies the provider's signature before any side effect, "
+                    "an independent security review, and a separate owner "
+                    "decision.")
 
 _CUSTOMER_SCOPED = ("Customer self-service, scoped to the caller's own records "
                     "by `write_guard.set_customer_scope`. The caller is "
@@ -262,8 +270,8 @@ UNGATED_ROUTES: Dict[str, str] = {
     "GET /auth/guest/status": _FEATURE_FLAG,
 
     # Inbound provider webhooks
-    "GET /whatsapp/inbound": _WEBHOOK,
-    "POST /whatsapp/inbound": _WEBHOOK,
+    "GET /whatsapp/inbound": _REFUSED_IN_CODE,
+    "POST /whatsapp/inbound": _REFUSED_IN_CODE,
     "POST /slack/events": _WEBHOOK,
     "POST /slack/interactive": _WEBHOOK,
     "POST /teams/messages": _WEBHOOK,
@@ -409,6 +417,36 @@ def route_key(method: str, path: str) -> str:
     return f"{method.upper()} {path}"
 
 
+def served_routes(app: Any) -> List[Any]:
+    """Every route the application serves, in matching order, including those
+    added through a router and routers nested inside routers.
+
+    From FastAPI 0.14x `app.routes` holds one opaque object per included router,
+    so reading it directly finds almost nothing. The framework's own walker gives
+    each route with the prefix and the dependencies it is really served under. On
+    an older framework `app.routes` is already flat. If neither holds, the opaque
+    objects reach `classify`, which reports them and fails the audit."""
+    try:
+        from fastapi.routing import iter_route_contexts
+    except ImportError:
+        return list(app.routes)
+    return list(iter_route_contexts(app.routes))
+
+
+def is_a(route: Any, *kinds: type) -> bool:
+    """isinstance for a served route, which may be the framework's wrapper."""
+    return isinstance(getattr(route, "original_route", route), kinds)
+
+
+def find_route(app: Any, method: str, path: str) -> Any:
+    """The first served HTTP route for this method and path template."""
+    from starlette.routing import Route
+    for r in served_routes(app):
+        if is_a(r, Route) and r.path == path and method in (r.methods or ()):
+            return r
+    raise AssertionError(f"{method} {path} is not registered")
+
+
 def gates_on(route: Any) -> set:
     """The gate dependencies in force for one route.
 
@@ -448,9 +486,9 @@ def route_keys(route: Any) -> List[str]:
     from fastapi.routing import APIWebSocketRoute
     from starlette.routing import Route as StarletteRoute
 
-    if isinstance(route, APIWebSocketRoute):
+    if is_a(route, APIWebSocketRoute):
         return [f"WS {route.path}"]
-    if isinstance(route, StarletteRoute):
+    if is_a(route, StarletteRoute):
         return [route_key(m, route.path)
                 for m in sorted(route.methods or []) if m != "HEAD"]
     return []
@@ -490,13 +528,13 @@ def classify(app: Any) -> Dict[str, List[str]]:
     unclassified: List[str] = []
     seen: set = set()
 
-    for route in app.routes:
+    for route in served_routes(app):
         keys = route_keys(route)
         if not keys:
             # A Mount serves a whole sub-application and cannot be gated per
             # route; it is named so a reviewer sees it, rather than skipped.
-            label = ("MOUNT " if isinstance(route, Mount) else
-                     type(route).__name__ + " ")
+            label = ("MOUNT " if is_a(route, Mount) else
+                     type(getattr(route, "original_route", route)).__name__ + " ")
             unclassified.append(label + str(getattr(route, "path", "?")))
             continue
         for key in keys:
@@ -516,3 +554,28 @@ def classify(app: Any) -> Dict[str, List[str]]:
             "handler_authorized": sorted(handler_authorized),
             "undeclared": sorted(undeclared), "stale": sorted(stale),
             "unclassified": sorted(unclassified)}
+
+
+# ── Data-gated operations that public read opens to everyone ─────────────────
+#
+# The data gate reads a write from the request's `mode` or `action`. Under
+# API_PUBLIC_READ=1 any other request is a read, whatever its HTTP method. These
+# are the non-GET operations that posture therefore admits without a session.
+# test_route_authorization_sweep.py measures the set and requires it to be this one.
+_CHAT = ("Agent question endpoint; a POST because the question is in the body. "
+         "The caller's role is stamped as anonymous, and the write guard "
+         "refuses every stored procedure mode that writes for that role. "
+         "Limited per address with every other anonymous read.")
+
+PUBLIC_READ_OPERATIONS: Dict[str, str] = {
+    **{f"POST /{name}": _CHAT for name in (
+        "account-chat", "accounting-chat", "activity-chat", "case-chat",
+        "contact-chat", "lead-chat", "leads-chat", "notification-chat",
+        "notifications-chat", "opportunity-chat", "orchestrator-chat",
+        "order-chat", "orders-chat", "prod-chat")},
+    "POST /voice/azure-token": (
+        "Issues a ten-minute speech token so the storefront microphone works "
+        "before sign-in (docs/decision_d01_retire_public_read.md). It reads and "
+        "writes no CRM data. What it exposes is speech usage on the Azure "
+        "account, bounded only by the per-address limit and the provider quota."),
+}

@@ -381,6 +381,9 @@ def _govern_autoact(action: str, sig: Dict[str, Any]) -> Optional[str]:
     auto, why = gp.may_auto_execute(action, pol)
     if auto:
         return None
+    contained = gp.contained_policy(action, pol)
+    if contained:
+        return f"not executed — {contained}"
     rows = execute_sp(
         "SELECT count(*) AS n FROM action_approvals "
         "WHERE action_type=%(a)s AND status='pending'", {"a": action})
@@ -397,20 +400,25 @@ def _govern_autoact(action: str, sig: Dict[str, Any]) -> Optional[str]:
     return f"proposed {action} for approval ({aid[:8]}; {why})"
 
 
-def _ledger_autoact(action: str, sig: Dict[str, Any], result: Dict[str, Any]) -> None:
-    """An auto-action that a policy authorised is ledgered as such — technical
-    decider = the policy, accountable owner = its declared owner."""
+def _claimed_autoact(action: str, sig: Dict[str, Any], sql: str, done: str) -> str:
+    """Claim under the standing policy, act, then close the claim. No claim, no
+    action: technical decider = the policy, accountable owner = its declared owner."""
+    from app.core import governance
+    from app.core import governance_policy as gp
+    claim = governance.claim_policy_execution(
+        action, "supervisor",
+        f"{gp.policy_for(action).get('policy_owner') or 'unowned'}:{action}",
+        {"rule": sig.get("rule"), "headline": sig.get("headline"), "cap": 25})
+    if claim is None:
+        return f"{action} not executed — it could not be authorised and recorded first"
     try:
-        from app.core import governance
-        from app.core import governance_policy as gp
-        pol = gp.policy_for(action)
-        governance.record_preauthorized(
-            action, "supervisor",
-            f"{pol.get('policy_owner') or 'unowned'}:{action}",
-            {"rule": sig.get("rule"), "headline": sig.get("headline"), "cap": 25},
-            result, entity_type=None, entity_id=None)
-    except Exception as exc:                                       # noqa: BLE001
-        logger.warning(f"[supervisor] auto-action ledger skipped for {action}: {exc}")
+        r = execute_sp(sql)
+    except Exception as exc:
+        governance.finish_policy_execution(claim, action, {"error": str(exc)}, ok=False)
+        raise
+    governance.finish_policy_execution(
+        claim, action, {"emitted": (r[0].get("r") if r else None)}, ok=True)
+    return done
 
 
 def _autoact(sig: Dict[str, Any]) -> Optional[str]:
@@ -418,18 +426,16 @@ def _autoact(sig: Dict[str, Any]) -> Optional[str]:
         note = _govern_autoact("supervisor.emit_dunning", sig)
         if note:
             return note
-        r = execute_sp("SELECT fn_emit_overdue_invoice_events(25) AS r")
-        _ledger_autoact("supervisor.emit_dunning", sig,
-                        {"ok": True, "emitted": (r[0].get("r") if r else None)})
-        return "emitted overdue-invoice events (policy-authorised)"
+        return _claimed_autoact("supervisor.emit_dunning", sig,
+                                "SELECT fn_emit_overdue_invoice_events(25) AS r",
+                                "emitted overdue-invoice events (policy-authorised)")
     if sig.get("auto") == "leads":
         note = _govern_autoact("supervisor.emit_hot_leads", sig)
         if note:
             return note
-        r = execute_sp("SELECT fn_emit_hot_lead_events(25) AS r")
-        _ledger_autoact("supervisor.emit_hot_leads", sig,
-                        {"ok": True, "emitted": (r[0].get("r") if r else None)})
-        return "emitted hot-lead events (policy-authorised)"
+        return _claimed_autoact("supervisor.emit_hot_leads", sig,
+                                "SELECT fn_emit_hot_lead_events(25) AS r",
+                                "emitted hot-lead events (policy-authorised)")
     if sig.get("auto") == "churn_campaign":
         # An agent INITIATING commercial action — so it goes through policy:
         # the campaign is PROPOSED to the governance queue and routed to the

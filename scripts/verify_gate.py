@@ -119,6 +119,28 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_approval_executes_verified_row.py",  # an approval executes the row it verified
     "test_release_guard_transport_flags.py",  # dev transport flags block a deployed start
     "test_unmetered_model_is_refused.py",  # an unmeterable model is refused
+    "test_new01_whatsapp_refused.py",  # WhatsApp inbound refused in code (NEW-01)
+    "test_new02_no_staff_by_number.py",  # no staff access by telephone number (NEW-02)
+    "test_release_guard_containment.py",  # containment is a startup invariant; webhooks name verifiers
+    "test_zi_f1_signin_fail_closed.py",  # sign-in refuses a NULL hash (ZI-F1)
+    "test_zi_f1_no_vulnerable_signin_artifact.py",  # no active SQL restores the pre-ZI-F1 sign-in (ZIF1-O01)
+    "test_zi_f3_convert_signup_lead_owner_only.py",  # only the owner may run the signup conversion (ZI-F3)
+    "test_b3a_auth_credentials_app_write_scope.py",  # crm_app writes only five credential columns (B3a)
+    "test_b3a_f01_auth_owner_retire.py",  # unused auth roles cannot log in or write credentials (B3a-F01)
+    "test_b3b_approval_integrity.py",  # crm_app may tighten governance, never loosen it or manufacture an approval (B3b)
+    "test_route_authorization_sweep.py",   # every gated route refuses before it runs (B3b-R13)
+    "test_cancellation_definer_boundary.py",  # the cancellation functions are not open to everyone
+    "test_f02a_backup_principal.py",       # the audit login reads no password verifier (F02-A)
+    "test_cancellation_independent_proof.py",  # crm_app cannot supply the proof behind a cancellation (S1-R18)
+    "test_dsar_export_completeness.py",    # a certified export is complete and about one person
+    "test_identity_exception.py",          # the Stage 1 identity exception ends by itself, with reminders
+    "test_escalation_notice.py",           # an urgent escalation reaches the executives
+    "test_ungated_routes_are_declared.py",  # a route is gated or declared, nested routers included
+    "test_ac1b_admin_containment.py",      # routing and anomaly writes need an administrator
+    "test_ac1_registrant_containment.py",  # signing up does not grant CRM access
+    "test_sf1_memory_containment.py",      # a guest neither reads nor writes staff memory
+    "test_principal_kinds_and_routes.py",  # no static route is hidden by a parameterised one
+    "test_session_routes_are_gated.py",    # stored sessions cannot be listed or deleted anonymously
     "test_openai_model_parameters.py",     # the request is one the model accepts
     "test_kb_rewrite_language.py",         # a missed question is searched again in English
 ])
@@ -394,7 +416,12 @@ def main() -> int:
         if rc != 0:
             print("  controls: FAILED")
             for l in out.splitlines():
-                if l.startswith("FAILED"):
+                # ERROR lines as well as FAILED lines. pytest reports a test whose
+                # fixture or setup raised as ERROR, not FAILED, and the `-rsfE`
+                # summary already emits both; printing only FAILED left a run
+                # reporting "11 errors" without naming any of them (CI run
+                # 50828248905). This changes what is printed, never the verdict.
+                if l.startswith(("FAILED", "ERROR")):
                     # 110 characters cut these lines mid-NODE-ID -- the test
                     # names here reach 145 with their class path, so the width
                     # truncated the only part that says what failed. The reason
