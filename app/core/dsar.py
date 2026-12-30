@@ -82,6 +82,9 @@ DIRECT: Dict[str, Tuple[str, ...]] = {
     "leads":                      ("lead_id", "email", "phone"),
     "accounts":                   ("account_id",),
     "channel_identities":         ("account_id",),
+    # When their address or number changed, as recorded for order cancellation.
+    # Holds no address and no number.
+    "contact_destination_changes": ("contact_id",),
     # Their activity
     "activities":                 ("contact_id", "lead_id", "account_id"),
     "activity_participants":      ("contact_id",),
@@ -169,6 +172,28 @@ BY_ENTITY: Tuple[str, ...] = (
     "agent_utterances", "action_approvals", "custom_field_values",
 )
 
+# SUBJECT_LOG: table -> (its id column, fields disclosed, what is left out). Matched
+# on every id the subject resolves to, like BY_ENTITY, for a log whose id column has
+# another name. The fields are a list to disclose, so a column added later stays out
+# until somebody decides about it.
+SUBJECT_LOG: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+    # That we erased something about them, from where and when. The log keeps no
+    # content, and the export only reads it: the accountability record (Art. 5(2))
+    # is append-only and stays as it is.
+    "erasure_events": ("subject_id", ("table_name", "row_pk", "subject_entity", "subject_id", "occurred_at"),
+                       "who performed the erasure (staff or system identity) and internal transaction numbers"),
+}
+
+# Tables whose own SQL file is applied apart from the committed baseline, so a database
+# may lack them: table -> that file. Absent, they hold nothing and are not a phantom
+# entry. Present, they are treated like any other table.
+NOT_EVERYWHERE: Dict[str, str] = {
+    "contact_destination_changes": "cancellation_independent_proof.sql",
+    "erasure_events": "erasure_s2_object_creation.sql",
+    "erasure_tickets": "erasure_s2_object_creation.sql",
+    "owner_personhood": "owner_personhood_register.sql",
+}
+
 # CHILD: table -> (its fk column, parent table, parent's pk). Exported after
 # the parent, keyed on the parent rows this subject actually owns.
 CHILD: Dict[str, Tuple[str, str, str]] = {
@@ -183,6 +208,9 @@ CHILD: Dict[str, Tuple[str, str, str]] = {
     # legitimately shows only recent ones -- which is retention working, not
     # data being withheld.
     "order_cancel_verifications":  ("order_id", "orders", "order_id"),
+    # That an order got another contact or date. The rows about the contact's own
+    # address or number come through DIRECT.
+    "contact_destination_changes": ("order_id", "orders", "order_id"),
     "order_items_backup_v5e4":     ("order_id", "orders", "order_id"),
     "invoice_orders":              ("invoice_id", "invoices", "invoice_id"),
     "opportunity_lines":           ("opportunity_id", "opportunities", "opportunity_id"),
@@ -268,6 +296,16 @@ EXCLUDED: Dict[str, str] = {
         "these records would belong to is not implemented — _resolve() accepts "
         "only contact/lead/account/email. Premise verified by "
         "EXCLUSION_PREMISES.",
+    "erasure_tickets":
+        "A permission to erase that exists only inside the transaction doing the "
+        "erasure: fn_erasure_open writes it and fn_erasure_close removes it. No "
+        "login may read it, the application included. What was erased about a "
+        "subject, and when, is in erasure_events, which is exported.",
+    "owner_personhood":
+        "Staff governance record: whether a staff identity is a person or a "
+        "service, why, and who declared it. subject_id names an owner or an "
+        "employee, never a customer; EXCLUSION_PREMISES verifies that against "
+        "the data. Staff requests: see employees.",
     "n8n_chat_histories": "Legacy n8n chat log, retired 2026-08-05. Retained "
                           "read-only pending deletion; searched manually on "
                           "request because its session key has no subject link.",
@@ -302,6 +340,14 @@ EXCLUSION_PREMISES: Dict[str, Dict[str, Any]] = {
                "data subject. A value outside this set may identify a person, "
                "which would make the exclusion an under-disclosure.",
     },
+    "owner_personhood": {
+        "column": "subject_id",
+        # Ids that must not occur: a customer's.
+        "never_in": (("contacts", "contact_id"), ("leads", "lead_id"), ("accounts", "account_id")),
+        "why": "the table is EXCLUDED from customer exports because it "
+               "classifies staff identities. An id that belongs to a customer "
+               "would make the exclusion an under-disclosure.",
+    },
 }
 
 
@@ -321,7 +367,25 @@ def exclusion_premises() -> Dict[str, Any]:
                 cur.execute("SELECT to_regclass(%s)", (f"public.{table}",))
                 if cur.fetchone()[0] is None:
                     continue            # phantom entries are coverage()'s job
+                cur.execute("SELECT has_table_privilege(%s, 'SELECT')", (f"public.{table}",))
+                if not cur.fetchone()[0]:
+                    violations.append({"table": table, "column": spec["column"],
+                                       "unexpected": ["this login cannot read the table, so the reason was not checked"],
+                                       "allowed": [], "why": spec["why"]})
+                    continue
                 col = spec["column"]
+                hits = []
+                for other, key in spec.get("never_in", ()):
+                    cur.execute(f'SELECT count(*) FROM public."{table}" t WHERE EXISTS '
+                                f'(SELECT 1 FROM public."{other}" o WHERE o."{key}"::text = t."{col}"::text)')
+                    n = cur.fetchone()[0]
+                    if n:
+                        hits.append(f"{n} row(s) name a row of {other}")
+                if "never_in" in spec:
+                    if hits:
+                        violations.append({"table": table, "column": col, "unexpected": hits,
+                                           "allowed": ["no id of a customer"], "why": spec["why"]})
+                    continue
                 cur.execute(f'SELECT DISTINCT "{col}" FROM public."{table}" '
                             f'WHERE "{col}" IS NOT NULL')
                 seen = {r[0] for r in cur.fetchall()}
@@ -737,15 +801,16 @@ def coverage() -> Dict[str, Any]:
     finally:
         conn.close()
 
-    declared = set(DIRECT) | set(BY_ENTITY) | set(CHILD) | set(EXCLUDED)
+    declared = set(DIRECT) | set(BY_ENTITY) | set(SUBJECT_LOG) | set(CHILD) | set(EXCLUDED)
     undeclared = sorted(set(live) - declared)
     # A manifest entry for a table that no longer exists is also a defect: it
     # means the export is silently doing nothing for that entry.
-    phantom = sorted(declared - all_tables)
+    phantom = sorted(declared - all_tables - set(NOT_EVERYWHERE))
     return {
         "subject_linked_tables": len(live),
         "declared": len(declared & (all_tables | set(live))),
         "included_direct": len(DIRECT), "included_by_entity": len(BY_ENTITY),
+        "included_subject_log": len(SUBJECT_LOG),
         "included_child": len(CHILD), "excluded": len(EXCLUDED),
         "undeclared": undeclared,
         "phantom_manifest_entries": phantom,
@@ -855,6 +920,11 @@ def export_subject(subject_type: str, subject_id: str,
     schema. An export that cannot be certified complete must not be handed to a
     subject as though it were."""
     cov = coverage()
+    prem = exclusion_premises()
+    if strict and not prem["ok"]:
+        raise IncompleteExport(
+            "the reason for leaving a table out no longer holds: "
+            + "; ".join(f"{v['table']}: {v['unexpected']}" for v in prem["violations"]))
     if strict and not cov["complete"]:
         raise IncompleteExport(
             f"manifest does not cover the schema: undeclared={cov['undeclared']} "
@@ -864,6 +934,7 @@ def export_subject(subject_type: str, subject_id: str,
     conn = get_connection()
     sections: Dict[str, Any] = {}
     withheld: Dict[str, str] = {}
+    failed: List[str] = []
     try:
         conn.set_session(readonly=True)          # the DB refuses a write
         with conn.cursor() as cur:
@@ -893,8 +964,31 @@ def export_subject(subject_type: str, subject_id: str,
                     key = f"p_{col}"
                     lhs = f'lower("{col}"::text)' if col == "email" else f'"{col}"::text'
                     rhs = f"lower(%({key})s)" if col == "email" else f"%({key})s"
-                    clauses.append(f"{lhs} = {rhs}")
+                    clause = f"{lhs} = {rhs}"
                     params[key] = str(ids[col])
+                    if col == "phone" or col in ACCOUNT_SCOPED:
+                        # A number can belong to an office or a household, and an
+                        # account keeps the orders of people who have since moved
+                        # to another one. A row found only that way, and naming
+                        # another contact, is somebody else's (Art. 15(4)). For a
+                        # number, so is a row with another address.
+                        other = []
+                        if "contact_id" in live[table]:
+                            other.append('"contact_id" IS NOT NULL AND "contact_id"::text IS DISTINCT FROM %(own_contact)s')
+                            params["own_contact"] = str(ids["contact_id"]) if ids["contact_id"] else None
+                        if col == "phone" and "email" in live[table]:
+                            other.append("coalesce(\"email\"::text, '') <> '' AND lower(\"email\"::text) IS DISTINCT FROM lower(%(own_email)s)")
+                            params["own_email"] = ids["email"]
+                        if other:
+                            someone_else = "(" + ") OR (".join(other) + ")"
+                            cur.execute(f'SELECT count(*) FROM public."{table}" WHERE {clause} AND ({someone_else})', params)
+                            n = cur.fetchone()[0]
+                            if n:
+                                how = "telephone number" if col == "phone" else "account"
+                                withheld[f"{table} (same {how})"] = (
+                                    f"{n} record(s) share the {how} and name another person (Art. 15(4))")
+                            clause = f"({clause} AND NOT ({someone_else}))"
+                    clauses.append(clause)
                 if not clauses:
                     if skipped_acct:
                         withheld[table] = (
@@ -919,7 +1013,11 @@ def export_subject(subject_type: str, subject_id: str,
             # a side door back to the data we just declined to release.
             entity_ids = [str(v) for k, v in subject_values.items()
                           if k.endswith("_id")
-                          and not (k in ACCOUNT_SCOPED and not release_account)]
+                          and not (k in ACCOUNT_SCOPED and not release_account)
+                          # subject_id repeats the account's own id when the
+                          # request is for an account.
+                          and not (not release_account
+                                   and str(v) == str(ids.get("account_id")))]
             if not release_account and ids.get("account_id"):
                 withheld["(entity-keyed tables, account rows)"] = (
                     f"records keyed on the account id were not searched: "
@@ -935,12 +1033,31 @@ def export_subject(subject_type: str, subject_id: str,
                     except Exception as exc:                    # noqa: BLE001
                         conn.rollback()
                         withheld[table] = f"query failed: {type(exc).__name__}"
+                        failed.append(table)
                         continue
                     if rows:
                         sections[table] = rows
+                for table, (col, fields, left_out) in SUBJECT_LOG.items():
+                    if table in NOT_EVERYWHERE and table not in live:
+                        continue
+                    try:
+                        sel = ", ".join(f'"{c}"' for c in fields)
+                        cur.execute(f'SELECT {sel} FROM public."{table}" WHERE "{col}"::text = ANY(%(ids)s)',
+                                    {"ids": entity_ids})
+                        rows = [dict(zip(fields, r)) for r in cur.fetchall()]
+                    except Exception as exc:                    # noqa: BLE001
+                        conn.rollback()
+                        withheld[table] = f"query failed: {type(exc).__name__}"
+                        failed.append(table)
+                        continue
+                    if rows:
+                        sections[table] = rows
+                        withheld[table + " (fields)"] = f"not disclosed: {left_out}"
 
             # ---- children of what we exported ----
             for table, (fk, parent, ppk) in CHILD.items():
+                if table in NOT_EVERYWHERE and table not in live:
+                    continue
                 parent_rows = sections.get(parent) or []
                 pids = [str(r[ppk]) for r in parent_rows if r.get(ppk) is not None]
                 if not pids:
@@ -951,11 +1068,16 @@ def export_subject(subject_type: str, subject_id: str,
                 except Exception as exc:                        # noqa: BLE001
                     conn.rollback()
                     withheld[table] = f"query failed: {type(exc).__name__}"
+                    failed.append(table)
                     continue
-                if rows:
-                    sections[table] = rows
+                if rows:            # DIRECT may already hold other rows of this table
+                    sections[table] = sections.get(table, []) + rows
     finally:
         conn.close()
+
+    # A table that could not be read is missing data, whatever the manifest says.
+    if strict and failed:
+        raise IncompleteExport(f"could not read: {', '.join(sorted(failed))}")
 
     total = sum(len(v) for v in sections.values())
     export = {
@@ -977,7 +1099,7 @@ def export_subject(subject_type: str, subject_id: str,
                                     if v is not None},
             "tables_with_data": len(sections),
             "total_rows": total,
-            "certified_complete": cov["complete"],
+            "certified_complete": cov["complete"] and prem["ok"] and not failed,
             "manifest_coverage": cov,
         },
         "withheld": withheld,
