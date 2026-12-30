@@ -128,7 +128,8 @@ unexpected address is the shape of a compromise. `/health`'s
 3. Revoke live sessions if the auth layer is implicated:
    `DELETE FROM auth_sessions;` (forces re-login; safe).
 4. Take a dump **before** any remediation that changes data —
-   `python -m scripts.backup_railway`. The pre-remediation state is evidence.
+   `Start-ScheduledTask -TaskName 'CRM Railway Backup'`, then copy the dump out of
+   `backups\`, where only the 14 newest are kept. The pre-remediation state is evidence.
 
 ## 5. Report to the OPC (PIPEDA)
 

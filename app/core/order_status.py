@@ -18,7 +18,7 @@ is imported, not restated:
     which are too late                voice_support.TOO_LATE_STATUSES
     what the return policy says       the knowledge base article
     what the customer is emailed      order_notifications.notify('order.cancelled')
-    how the action is ledgered        governance.record_preauthorized
+    how the action is ledgered        governance.claim_policy_execution
     who is told                       voice_support._notify_employee_of_cancellation
 
 A second copy of any of those would be a second policy, and the weaker of the
@@ -46,16 +46,14 @@ does not verify never reaches a query at all.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import logging
 import os
-import secrets
-from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
-import psycopg2.errors
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 
@@ -72,8 +70,10 @@ WEB_CANCEL_POLICY = "web_order_cancel"
 
 # Email is slower than SMS and lands in a client the customer may have to go and
 # open, so the code lives longer than the phone's 5 minutes.
-OTP_TTL = int(os.getenv("ORDER_CANCEL_OTP_TTL", "900"))
-OTP_ATTEMPTS = int(os.getenv("ORDER_CANCEL_OTP_ATTEMPTS", "3"))
+# Both are fixed in the database (fn_cancel_issue, fn_cancel_confirm). These are
+# for the status page only.
+OTP_TTL = 900
+OTP_ATTEMPTS = 3
 OTP_SENDS_PER_HOUR = int(os.getenv("ORDER_CANCEL_OTP_PER_HOUR", "5"))
 
 # ── Why the customer is cancelling ──────────────────────────────────────────
@@ -387,183 +387,68 @@ def summary(order_id: str) -> Optional[Dict[str, Any]]:
 # THE VERIFICATION -- durable, because two HTTP requests are not one call
 # ============================================================================
 
-def _hash_code(code: str) -> str:
-    return hashlib.sha256((code or "").encode("utf-8")).hexdigest()
-
-
-def issue_code(order_id: str, email: str,
-               reason: Optional[str] = None,
+def issue_code(order_id: str, reason: Optional[str] = None,
                reason_detail: Optional[str] = None) -> Dict[str, Any]:
-    """Mail a one-time code to the address ON THE ORDER and record its hash.
+    """Mail a one-time code to the address ON THE ORDER.
 
-    The destination is read from the record and is never accepted from the
-    request. That is the entire security value of this step: a link holder who
-    is not the customer can ask for a code all day and every one of them lands
-    in the customer's mailbox, where it is evidence rather than access.
+    The database chooses the destination, makes the code and keeps its hash
+    (cancel_verifier.py). Nothing here can name another address: a link holder
+    who is not the customer can ask for a code all day and every one of them
+    lands in the customer's mailbox, where it is evidence rather than access.
+
+    The reason is stored HERE, with the code, and is never accepted again at
+    confirm time. A value the browser supplies twice can differ between the
+    two, and the audit row would then attest to a reason the customer never saw.
     """
     from app.agents.auth.router import _send_otp_email
+    from app.core import cancel_verifier
 
-    code = "{:06d}".format(secrets.randbelow(1000000))
-    expires = datetime.now(timezone.utc) + timedelta(seconds=OTP_TTL)
-
-    conn = get_connection()
     try:
-        with conn.cursor() as cur:
-            # Exactly one live code per order. Without this, requesting a second
-            # code leaves the first one valid, and `attempts` is then a budget
-            # per row rather than per order -- three guesses becomes three per
-            # code, unbounded by re-requesting.
-            cur.execute(
-                "UPDATE order_cancel_verifications "
-                "SET consumed_at = now(), consumed_result = 'superseded' "
-                "WHERE order_id = %s::uuid AND consumed_at IS NULL",
-                (str(order_id),))
-            # The reason is written HERE, with the code, and is never accepted
-            # again at confirm time. A value the browser supplies twice can
-            # differ between the two, and the audit row would then attest to a
-            # reason the customer never saw on screen.
-            cur.execute(
-                "INSERT INTO order_cancel_verifications "
-                "  (order_id, code_hash, recipient_email, channel, expires_at, "
-                "   reason, reason_detail, recipient_destination) "
-                # recipient_destination is the canonical field the authority
-                # check reads, on every channel. recipient_email keeps its
-                # existing value for anything already reading it.
-                "VALUES (%s::uuid, %s, %s, 'web', %s, %s, %s, %s) "
-                "RETURNING verification_id::text",
-                (str(order_id), _hash_code(code), email.strip(), expires,
-                 reason, reason_detail, email.strip()))
-            verification_id = cur.fetchone()[0]
-        conn.commit()
-    except Exception as exc:                              # noqa: BLE001
-        conn.rollback()
-        # THE TYPE, NOT THE MESSAGE. This read "order_cancel_verifications" and
-        # "does not exist" out of str(exc), and PostgreSQL's MISSING COLUMN
-        # message contains both:
-        #
-        #   column "recipient_destination" of relation
-        #   "order_cancel_verifications" does not exist
-        #
-        # so a missing column was reported as a missing table, naming an
-        # artifact that was already applied. An operator following that message
-        # applies order_status_self_service.sql again and the failure persists;
-        # the file actually missing is cancellation_authority.sql. The
-        # exception's class is the error's identity, while its message is only a
-        # rendering of it, and here the two diverge exactly where it costs most.
-        if isinstance(exc, psycopg2.errors.UndefinedTable):
-            logger.error("[order_status] order_cancel_verifications is MISSING "
-                         "(governance/sql/order_status_self_service.sql is not "
-                         "applied here) -- refusing the cancellation.")
-        elif isinstance(exc, psycopg2.errors.UndefinedColumn):
-            # Named separately because the remedy is a different file. The
-            # column is reported verbatim so the reader does not have to guess
-            # which artifact introduces it.
-            logger.error("[order_status] order_cancel_verifications is present "
-                         "but a column it needs is not (%s) -- a cancellation "
-                         "artifact is unapplied; see app/core/deploy_state.py "
-                         "for which file carries it. Refusing the cancellation.",
-                         str(exc).splitlines()[0])
-        else:
-            logger.error("[order_status] could not record verification: %s", exc)
+        got = cancel_verifier.issue(order_id, "web", reason, reason_detail)
+    except cancel_verifier.Unavailable as exc:
+        logger.error("[order_status] no cancellation code can be issued: %s", exc)
         return {"ok": False, "error": "verification_unavailable"}
-    finally:
-        conn.close()
+    if got.get("status") != "ok":
+        logger.warning("[order_status] the database issued no code for order %s: %s",
+                       order_id, got.get("status"))
+        return {"ok": False, "error": got.get("status") or "verification_unavailable"}
 
-    # The row is committed BEFORE the send, deliberately. A crash between the
+    # The record is committed BEFORE the send, deliberately. A crash between the
     # two leaves an unused code that expires harmlessly; the reverse ordering
     # would mail a code that nothing can verify.
     try:
-        _send_otp_email(email, code)
+        _send_otp_email(got["destination"], got["code"])
     except Exception as exc:                              # noqa: BLE001
         logger.error("[order_status] cancellation code send failed: %s", exc)
-        _close_verification(verification_id, "send_failed")
+        cancel_verifier.abandon(got["verification_id"])
         return {"ok": False, "error": "code_not_sent"}
 
     logger.info("[order_status] cancellation code issued for order %s", order_id)
-    return {"ok": True, "verification_id": verification_id,
-            "expires_in": OTP_TTL, "sent_to": _mask_email(email)}
-
-
-def _close_verification(verification_id: str, result: str) -> None:
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE order_cancel_verifications "
-                "SET consumed_at = now(), consumed_result = %s "
-                "WHERE verification_id = %s::uuid AND consumed_at IS NULL",
-                (result, str(verification_id)))
-        conn.commit()
-    except Exception as exc:                              # noqa: BLE001
-        conn.rollback()
-        logger.warning("[order_status] could not close verification: %s", exc)
-    finally:
-        conn.close()
+    return {"ok": True, "verification_id": got["verification_id"],
+            "expires_in": got["expires_in"], "sent_to": _mask_email(got["destination"])}
 
 
 def check_code(order_id: str, code: str) -> Dict[str, Any]:
-    """Consume the live code for this order, if the submitted one matches.
+    """Give the customer's answer to the database, which decides.
 
-    The row is CONSUMED inside the same transaction that reads it, under
-    FOR UPDATE, so a code cannot be replayed and two concurrent confirms cannot
-    both win. That matters more here than on the phone: a web form can be
-    submitted twice by a double click, and both submissions would otherwise pass
-    verification and race into the cancellation.
+    The record is locked and consumed in one transaction there, so a code cannot
+    be replayed and two concurrent confirms cannot both win. The reason comes
+    back from the record, so the audit trail holds what the customer chose.
     """
-    conn = get_connection()
+    from app.core import cancel_verifier
+
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT verification_id::text, code_hash, attempts, expires_at, "
-                "       reason, reason_detail "
-                "  FROM order_cancel_verifications "
-                " WHERE order_id = %s::uuid AND consumed_at IS NULL "
-                " ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
-                (str(order_id),))
-            row = cur.fetchone()
-            if not row:
-                conn.rollback()
-                return {"ok": False, "error": "no_pending_code"}
-
-            vid, code_hash, attempts, expires_at, reason, reason_detail = row
-            if expires_at <= datetime.now(timezone.utc):
-                cur.execute(
-                    "UPDATE order_cancel_verifications SET consumed_at=now(), "
-                    "consumed_result='expired' WHERE verification_id=%s::uuid",
-                    (vid,))
-                conn.commit()
-                return {"ok": False, "error": "expired"}
-
-            if not hmac.compare_digest(_hash_code(code), code_hash):
-                attempts += 1
-                locked = attempts >= OTP_ATTEMPTS
-                cur.execute(
-                    "UPDATE order_cancel_verifications "
-                    "   SET attempts = %s, "
-                    "       consumed_at = CASE WHEN %s THEN now() END, "
-                    "       consumed_result = CASE WHEN %s THEN 'locked_out' END "
-                    " WHERE verification_id = %s::uuid",
-                    (attempts, locked, locked, vid))
-                conn.commit()
-                return {"ok": False,
-                        "error": "locked_out" if locked else "wrong_code",
-                        "attempts_left": max(0, OTP_ATTEMPTS - attempts)}
-
-            cur.execute(
-                "UPDATE order_cancel_verifications SET consumed_at=now(), "
-                "consumed_result='verified' WHERE verification_id=%s::uuid",
-                (vid,))
-        conn.commit()
-        # The reason comes back FROM THE ROW, so what reaches the audit record
-        # is what was stored when the customer chose it.
-        return {"ok": True, "verification_id": vid,
-                "reason": reason, "reason_detail": reason_detail}
-    except Exception as exc:                              # noqa: BLE001
-        conn.rollback()
+        got = cancel_verifier.confirm(order_id, "web", code)
+    except cancel_verifier.Unavailable as exc:
         logger.error("[order_status] code check failed: %s", exc)
         return {"ok": False, "error": "verification_unavailable"}
-    finally:
-        conn.close()
+    status = got.get("status")
+    if status == "ok":
+        return {"ok": True, "verification_id": got["verification_id"],
+                "reason": got.get("reason"), "reason_detail": got.get("reason_detail")}
+    if status in ("wrong_code", "locked_out"):
+        return {"ok": False, "error": status, "attempts_left": got.get("attempts_left") or 0}
+    return {"ok": False, "error": status or "verification_unavailable"}
 
 
 def sweep_verifications(days: int = 30) -> int:
@@ -571,10 +456,8 @@ def sweep_verifications(days: int = 30) -> int:
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM order_cancel_verifications "
-                "WHERE created_at < now() - make_interval(days => %s)", (days,))
-            n = cur.rowcount
+            cur.execute("SELECT public.fn_cancel_sweep(%s)", (days,))
+            n = cur.fetchone()[0]
         conn.commit()
         return n or 0
     except Exception as exc:                              # noqa: BLE001
@@ -595,17 +478,19 @@ def perform_cancellation(order_id: str, *, verified_via: str,
                          reason_detail: Optional[str] = None,
                          verification_id: Optional[str] = None,
                          verification_channel: str = "web") -> Dict[str, Any]:
-    """Cancel, ledger, email, tell a human. In that order, for that reason.
+    """Claim, cancel, close the claim, email, tell a human. In that order.
 
-    Every step after the first is reached ONLY because the guarded UPDATE
+    Every step after the second is reached ONLY because the guarded UPDATE
     returned a row. Nothing here re-checks the status in Python: the predicate
     lives inside cancel_order_sp's WHERE clause, evaluated by Postgres under a
     row lock, so an order that ships between this request and the write is
     simply not cancelled and the customer is told so.
 
     Ordering is load-bearing:
+      0. the claim        -- the standing policy must permit the cancellation
+                             and the execution must be on record, or nothing runs
       1. the write        -- nothing may be said before this returns a row
-      2. the ledger       -- pre-authorized, terminal, never blocks the customer
+      2. the claim closed -- with what happened, whichever way it went
       3. the email        -- state read back from the provider, not asserted
       4. the human        -- told whatever happened to the email
       5. the escalation   -- only when the email did not reach 'accepted'
@@ -613,6 +498,37 @@ def perform_cancellation(order_id: str, *, verified_via: str,
     from app.core import escalation, governance, voice_support
 
     label = reason_label(reason, reason_detail)
+
+    claim = governance.claim_policy_execution(
+        "order.cancel", actor, WEB_CANCEL_POLICY,
+        {"order_id": str(order_id),
+         "verified_via": verified_via,
+         "verification_id": str(verification_id) if verification_id else None,
+         "channel": actor,
+         # Both the code and the rendered label. The code is what a report
+         # groups by; the label is what a human reading one row needs, and
+         # it must not depend on a dict that may have changed since.
+         "reason": reason,
+         "reason_detail": reason_detail,
+         "reason_label": label},
+        entity_type="order", entity_id=str(order_id))
+    if claim is None:
+        # The customer verified and asked; the platform may not act. A person
+        # takes it from here, and the order is untouched.
+        try:
+            escalation.open(
+                "order_cancel_not_authorised", actor,
+                summary="A verified customer asked to cancel; the platform may not "
+                        "do it automatically",
+                priority="high",
+                metadata={"internal_reason": "the standing policy did not authorise this "
+                                             "cancellation, or it could not be recorded",
+                          "order_id": str(order_id), "reason_label": label,
+                          "flow": "order.cancel", "channel": actor})
+        except Exception as exc:                          # noqa: BLE001
+            logger.error("[order_status] escalation failed: %s", exc)
+        return {"ok": False, "error": "not_cancelled", "prior_status": None,
+                "detail": "not authorised"}
 
     result = voice_support.cancel_order_sp({
         "order_id": order_id,
@@ -651,6 +567,9 @@ def perform_cancellation(order_id: str, *, verified_via: str,
         reason = result.get("reason") or result.get("error") or "unknown"
         logger.warning("[order_status] guarded UPDATE affected no rows: %s",
                        reason)
+        governance.finish_policy_execution(
+            claim, "order.cancel",
+            {"error": reason, "prior_status": result.get("prior_status")}, ok=False)
         try:
             escalation.open(
                 "order_cancel_race", actor,
@@ -666,31 +585,12 @@ def perform_cancellation(order_id: str, *, verified_via: str,
                 "prior_status": result.get("prior_status"),
                 "detail": reason}
 
-    # ---- the audit ledger. Pre-authorized: the POLICY decided this, not a
-    #      human, and record_preauthorized is explicit about that so no row ever
-    #      claims someone approved it.
-    approval_uuid = None
-    try:
-        approval_uuid = governance.record_preauthorized(
-            "order.cancel", actor, WEB_CANCEL_POLICY,
-            {"order_id": result["order_id"],
-             "order_number": result["order_number"],
-             "prior_status": result.get("prior_status"),
-             "verified_via": verified_via,
-             "channel": actor,
-             # Both the code and the rendered label. The code is what a report
-             # groups by; the label is what a human reading one row needs, and
-             # it must not depend on a dict that may have changed since.
-             "reason": reason,
-             "reason_detail": reason_detail,
-             "reason_label": label},
-            {"ok": True, "order_number": result["order_number"],
-             "cancelled_at": str(result.get("cancelled_at")),
-             "prior_status": result.get("prior_status")},
-            entity_type="order", entity_id=result["order_id"],
-            performed_at=result.get("cancelled_at"))
-    except Exception as exc:                              # noqa: BLE001
-        logger.error("[order_status] cancellation ledger write failed: %s", exc)
+    approval_uuid = claim["approval_uuid"]
+    governance.finish_policy_execution(
+        claim, "order.cancel",
+        {"order_number": result["order_number"],
+         "cancelled_at": str(result.get("cancelled_at")),
+         "prior_status": result.get("prior_status")}, ok=True)
 
     # ---- the confirmation email. voice_support._send_cancellation_email is
     #      reused rather than reimplemented because of what it does on failure:
@@ -706,7 +606,7 @@ def perform_cancellation(order_id: str, *, verified_via: str,
         ctx = _order_people(result["order_id"])
         voice_support._notify_employee_of_cancellation(
             ctx, result, verified_via, email_state, email_detail,
-            approval_uuid or "", "", channel=actor, reason_label=label)
+            approval_uuid, "", channel=actor, reason_label=label)
     except Exception as exc:                              # noqa: BLE001
         logger.warning("[order_status] employee notification skipped: %s", exc)
 
@@ -1089,10 +989,21 @@ async def order_cancel_request(request: Request, body: Dict[str, Any] = Body(...
                             "this address. Please try again later or contact "
                             "us.")}
 
-    res = issue_code(order_id, email, reason, reason_detail)
+    res = issue_code(order_id, reason, reason_detail)
     if not res.get("ok"):
         logger.warning("[order_status] code not issued (%s) from %s",
                        res.get("error"), _client_ip(request))
+        if res.get("error") == "destination_changed":
+            return {"ok": False, "error": "unverifiable",
+                    "message": ("The contact details for this order changed after "
+                                "it was placed, so we can't verify the request "
+                                "here. Please contact us and a colleague will "
+                                "help you cancel it.")}
+        if res.get("error") == "rate_limited":
+            return {"ok": False, "error": "rate_limited",
+                    "message": ("Too many verification codes have been requested "
+                                "for this order. Please try again later or contact "
+                                "us.")}
         return {"ok": False, "error": res.get("error"),
                 "message": ("We couldn't send the verification code just now. "
                             "Please contact us and a colleague will help.")}
@@ -1200,8 +1111,12 @@ async def order_status_health():
             conn.close()
     except Exception:                                     # noqa: BLE001
         pass
-    return {"ok": signed and table, "links_signable": signed,
+    from app.core import cancel_verifier
+    verifier = await asyncio.to_thread(cancel_verifier.ready)
+    return {"ok": signed and table and verifier, "links_signable": signed,
             "verification_table": table,
+            # False means that customers cannot cancel here and are sent to a person.
+            "cancellation_codes_ready": verifier,
             # Where an emailed button actually points. If this is the API origin
             # in production, the pages are not there and every button 500s.
             "public_site": _public_site(),

@@ -14,7 +14,7 @@ There are three write boundaries, not one:
     database.execute_sp   stored-procedure calls — guard_query,
                           readonly_context, customer-scope fail-closed,
                           forbidden-procedure list
-    get_connection()      ~204 direct DML sites across 75 modules, guarded by
+    get_connection()      ~204 direct DML sites across 79 modules, guarded by
                           NOTHING. It resolves tenancy, borrows from the pool
                           and sets the encoding. That is all it does.
 
@@ -31,9 +31,9 @@ so nobody could review it, measure its coverage, or notice it growing. This
 file is that enumeration, and `release_guard` checks it, so a NEW module that
 starts writing directly has to be declared rather than merely noticed.
 
-THE NUMBER THAT MATTERS. Of 75 modules, 64 are reachable only through an
-admin-gated router or not through HTTP at all. **Twelve can be reached without
-authentication**, and those twelve are the ones worth a reviewer's attention.
+THE NUMBER THAT MATTERS. Of 79 modules, 68 are reachable only through an
+admin-gated router or not through HTTP at all. **Eleven can be reached without
+authentication**, and those eleven are the ones worth a reviewer's attention.
 They are listed first, individually, with the control that protects them.
 
 ADVISORY FIRST, DELIBERATELY. This ships reporting drift rather than blocking
@@ -77,7 +77,7 @@ _DML = re.compile(
 # PUBLIC SURFACE — reachable without authentication. Review these.
 # ============================================================================
 # Each entry names the control that stands in for authentication. These are the
-# twelve modules where "no uniform boundary" actually costs something, because
+# eleven modules where "no uniform boundary" actually costs something, because
 # the compensating control is per-path and can only be verified by reading it.
 PUBLIC_SURFACE: Dict[str, str] = {
     "app/agents/auth/router.py":
@@ -85,12 +85,6 @@ PUBLIC_SURFACE: Dict[str, str] = {
         "auth_sessions by definition — it is the thing that creates identity, "
         "so it cannot be behind identity. Guarded by bcrypt, OTP email and "
         "rate limits.",
-    "app/core/order_status.py":
-        "self-service order status and cancellation. VIEW needs an unforgeable "
-        "HMAC link; the CANCEL needs an email OTP to the address on file plus "
-        "a status predicate inside the UPDATE itself. Writes "
-        "order_cancel_verifications and delegates the mutation to "
-        "voice_support.cancel_order_sp.",
     "app/core/consent.py":
         "CASL unsubscribe. Writes email_suppression from a signed link — the "
         "HMAC is the authorization, exactly as it is for the governance "
@@ -191,6 +185,8 @@ ADMIN_GATED: Set[str] = {
 # agent bus, a governed capability, or another module in one of the lists above.
 # ============================================================================
 BACKGROUND: Set[str] = {
+    # The reminders that the Stage 1 identity exception ends; writes notifications.
+    "app/core/identity_exception.py",
     "app/agents/email/auto_reply.py", "app/agents/email/graph.py",
     "app/agents/email/inbound_bridge.py", "app/agents/email/structured.py",
     "app/core/assignable.py", "app/core/critic.py",

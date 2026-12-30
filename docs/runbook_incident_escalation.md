@@ -75,6 +75,18 @@ fine and the behaviour disagrees, suspect the check.
 Roll **back** when the last deploy is the likely cause and the previous build
 was known good. Railway keeps prior deploys — redeploy the last green one.
 
+**After the approval integrity boundary (B3b) is applied to production, never
+redeploy a release from before it.** Those releases cannot execute approvals on
+that database, and customers cannot cancel their orders. The only release to go
+back to is the approved recovery release, through the pull request that was
+prepared for it before B3b: one commit on top of `master` whose content is that
+release (`git commit-tree "<recovery>^{tree}" -p <master>`). Do not merge the
+branch `recovery/r18` itself: that conflicts with the new release, and the
+result is not the tested one. Railway's own **Redeploy**
+or **Rollback** button on an older deployment is not to be used. Keep
+`TRANSPORTS_ENABLED=0`. Afterwards `/health` must report the merged commit in
+`commit_sha`, `status: healthy`, and the order status page must send a code.
+
 Roll **forward** when the cause is data or configuration rather than code. A
 redeploy does not fix a missing migration, and rolling back a schema change that
 already ran can make things worse.

@@ -86,7 +86,37 @@ ESCALATION_ROLE = "CEO"          # D4
 DEFAULT_SLA_HOURS = 48           # D3
 
 _TTL = int(os.getenv("GOV_POLICY_TTL_SECS", "30"))
-_cache: Dict[str, Any] = {"at": 0.0, "rows": {}, "available": None}
+_cache: Dict[str, Any] = {"at": 0.0, "rows": {}, "available": None, "modes": None}
+
+# What an approval of an action type needs before it may execute. The authority is
+# the owner-written table approval_execution_modes
+# (sql/b3b_approval_integrity_boundary.sql). These are the same classifications,
+# used only on a database that does not carry that table yet, so an application
+# released before the database step is not less strict than it will be afterwards.
+# Every permitted type is named. One that is not named needs an owner release,
+# exactly as it does once the table is there.
+EXECUTIVE, OWNER_RELEASE, BLOCKED = "executive", "owner_release", "blocked"
+_MODES_BEFORE_INSTALL: Dict[str, str] = {
+    "policy.widen": BLOCKED,
+    "data.merge_contacts": BLOCKED,
+    "data.erase_record": OWNER_RELEASE,
+    "accounting.generate_invoice": OWNER_RELEASE,
+    "supervisor.emit_dunning": OWNER_RELEASE,
+    "quote.generate": OWNER_RELEASE,
+    "email.send_payment_reminder": OWNER_RELEASE,
+    "identity.materialize_link": OWNER_RELEASE,
+    "classification.record_tax_evidence": OWNER_RELEASE,
+    "contact.update_profile": OWNER_RELEASE,
+    "campaign.winback": EXECUTIVE,
+    "data.normalize_phones": EXECUTIVE,
+    "kb.publish": OWNER_RELEASE,
+    "meeting.book": EXECUTIVE,
+    "order.cancel": EXECUTIVE,
+    "scoring.activate": EXECUTIVE,
+    "tuning.adjust": EXECUTIVE,
+    "sms.send": OWNER_RELEASE,
+    "supervisor.emit_hot_leads": EXECUTIVE,
+}
 
 
 class GovernanceConfigError(RuntimeError):
@@ -140,8 +170,40 @@ def _load() -> Dict[str, Dict[str, Any]]:
         avail = True
     except Exception as exc:
         logger.debug(f"[governance_policy] table unavailable: {str(exc)[:120]}")
-    _cache.update(at=time.time(), rows=rows, available=avail)
+    modes: Optional[Dict[str, str]] = None          # None: the table is not installed
+    try:
+        if _rows("SELECT to_regclass('public.approval_execution_modes') IS NOT NULL AS there")[0]["there"]:
+            modes = {r["action_type"]: r["mode"] for r in
+                     _rows("SELECT action_type, mode FROM public.approval_execution_modes")}
+    except Exception as exc:
+        # Unknown is not "not installed": with no modes every type needs a release.
+        logger.warning(f"[governance_policy] execution modes unreadable: {str(exc)[:120]}")
+        modes = {}
+    _cache.update(at=time.time(), rows=rows, available=avail, modes=modes)
     return rows
+
+
+def decision_mode(action_type: str, params: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
+    """execution_mode() for a person's decision on a pending approval; the same rule
+    as the database's fn_approval_mode. An executive's decision is not the customer's
+    authority to cancel, so an order.cancel that names no verification record needs
+    an owner release."""
+    mode, installed = execution_mode(action_type)
+    if (mode == EXECUTIVE and action_type == "order.cancel"
+            and not str((params or {}).get("verification_id") or "").strip()):
+        return OWNER_RELEASE, installed
+    return mode, installed
+
+
+def execution_mode(action_type: str) -> Tuple[str, bool]:
+    """(mode, installed). `installed` is False when the database has no
+    approval_execution_modes table; then the classifications above apply. In both
+    cases a type nobody has classified needs an owner release."""
+    _load()
+    modes = _cache["modes"]
+    if modes is None:
+        return _MODES_BEFORE_INSTALL.get(action_type, OWNER_RELEASE), False
+    return modes.get(action_type, OWNER_RELEASE), True
 
 
 def invalidate_cache() -> None:
@@ -163,8 +225,38 @@ def may_auto_execute(action_type: str,
     """May this action execute WITHOUT a human decision? From the row only.
 
     Every 'no' names its reason, because the caller records it on the proposal
-    so the approver sees why it is in front of them."""
-    pol = policy or policy_for(action_type)
+    so the approver sees why it is in front of them.
+
+    The execution mode is judged as well as the policy: a standing policy, however
+    valid, does not replace the owner release a contained action type needs."""
+    ok, why = _policy_permits(action_type, policy or policy_for(action_type))
+    if ok:
+        contained = containment(action_type)
+        if contained:
+            return False, contained
+    return ok, why
+
+
+def containment(action_type: str) -> Optional[str]:
+    """Why this action type may not execute without its own release, or None."""
+    mode = execution_mode(action_type)[0]
+    if mode == EXECUTIVE:
+        return None
+    return (f"{action_type} may not execute automatically: it needs "
+            + ("a change made by the database owner" if mode == BLOCKED
+               else "a release by the database owner"))
+
+
+def contained_policy(action_type: str, policy: Dict[str, Any]) -> Optional[str]:
+    """The containment reason when it is the ONLY thing stopping a standing policy.
+
+    Such a caller stops instead of proposing. The policy says no person is asked
+    about each one, so turning every automatic attempt into a proposal would fill
+    the queue with items no executive can complete."""
+    return containment(action_type) if _policy_permits(action_type, policy)[0] else None
+
+
+def _policy_permits(action_type: str, pol: Dict[str, Any]) -> Tuple[bool, str]:
     if pol.get("source") != "db":
         return False, "no decision policy declared for this action type (fail closed)"
     if pol.get("decision_mode") == HUMAN_APPROVAL:
@@ -657,13 +749,38 @@ def classify_policy_change(action_type: str,
                            f"longer before a breach is declared")
         except (TypeError, ValueError):
             pass
-    if "sample_rate" in changes and cur.get("sample_rate") is not None:
+    if "sample_rate" in changes and changes["sample_rate"] != cur.get("sample_rate"):
+        old_r, new_r = cur.get("sample_rate"), changes["sample_rate"]
         try:
-            if float(changes["sample_rate"]) < float(cur["sample_rate"]):
-                out.append(f"sample_rate {cur['sample_rate']} -> "
-                           f"{changes['sample_rate']}: less is reviewed")
+            less = old_r is None or new_r is None or float(new_r) < float(old_r)
         except (TypeError, ValueError):
-            pass
+            less = True
+        if less:
+            out.append(f"sample_rate {old_r} -> {new_r}: less is reviewed, or how "
+                       f"much is reviewed is no longer comparable")
+    # The database applies the same list (b3b_approval_integrity_boundary.sql)
+    # and refuses whatever this misses, so an omission here costs the caller a
+    # refusal instead of a proposal; it cannot loosen anything.
+    for k in ("approver_role", "escalation_role"):
+        if k in changes:
+            new = str(changes[k]).upper()
+            if new != cur.get(k) and new != ESCALATION_ROLE:
+                out.append(f"{k} {cur.get(k)} -> {new}: another authority decides")
+    if "policy_owner" in changes and changes["policy_owner"] is not None             and changes["policy_owner"] != cur.get("policy_owner"):
+        out.append("policy_owner changed: another name stands behind the policy")
+    if "reversible" in changes and bool(changes["reversible"])             and not bool(cur.get("reversible")):
+        out.append("reversible -> true: the action is described as safer than declared")
+    if "action_class" in changes and changes["action_class"] != cur.get("action_class")             and changes["action_class"] != "financial":
+        out.append(f"action_class {cur.get('action_class')} -> "
+                   f"{changes['action_class']}: class-based controls may stop applying")
+    if "daily_proposal_cap" in changes and cur.get("daily_proposal_cap") is not None:
+        old_c, new_c = cur["daily_proposal_cap"], changes["daily_proposal_cap"]
+        try:
+            more = new_c is None or int(new_c) > int(old_c)
+        except (TypeError, ValueError):
+            more = True
+        if more:
+            out.append(f"daily_proposal_cap {old_c} -> {new_c}: more proposals a day")
     if "delegation_allowed" in changes and bool(changes["delegation_allowed"])             and not bool(cur.get("delegation_allowed")):
         out.append("delegation_allowed false -> true: the decision may move desk")
     if "status" in changes and str(changes["status"]) != "active"             and str(cur.get("status")) == "active":
@@ -693,6 +810,11 @@ def classify_tunable_change(key: str, old_value: Any,
         old_f, new_f = float(old_value), float(new_value)
     except (TypeError, ValueError):
         return []
+    # 0 switches the money floor OFF, so for this key it is the loosest value
+    # there is, not the strictest.
+    if key == "gov.hitl_amount":
+        old_f = old_f if old_f > 0 else float("inf")
+        new_f = new_f if new_f > 0 else float("inf")
     if (d > 0 and new_f > old_f) or (d < 0 and new_f < old_f):
         return [f"{key} {old_f:g} -> {new_f:g}: weakens the control"]
     return []

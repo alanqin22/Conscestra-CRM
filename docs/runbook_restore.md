@@ -51,7 +51,7 @@ Get-ChildItem D:\a\crm_agent\backups\railway-*.dump |
     Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}, LastWriteTime
 ```
 
-Filenames are `railway-YYYYMMDD-HHMMSS.dump` in **local time**. Cross-check
+Filenames are `railway-YYYYMMDD-HHMMSS.dump` in **UTC**. Cross-check
 against `backups\backup.log`, which records what each run verified — a dump
 whose log entry does not end in `verified: every checked table matches
 production` was never confirmed good.
@@ -61,9 +61,17 @@ production` was never confirmed good.
 Never restore a dump you have not just proved restorable.
 
 ```powershell
-cd D:\a\crm_agent
-python -m scripts.backup_railway
+Start-ScheduledTask -TaskName 'CRM Railway Backup'
 ```
+
+This starts the nightly job now. Once F02-A is applied it connects as `crm_backup`, with the login saved for your
+Windows account, and the last line in `backups\backup.log` is `backup finished, exit 0`. Next to the dump it writes
+`railway-<stamp>.receipt.json`: the login the database reported, the dump's SHA-256 and the comparison.
+
+By hand, `python -m scripts.backup_railway` uses `RAILWAY_DB_URL`, and refuses to contact production unless
+`BACKUP_SSLROOTCERT` names the server's certificate authority (`%LOCALAPPDATA%\Conscestra\railway_pg_root.crt`).
+Exit 2 with a line that starts with `SECURITY:` means that the dump is good but the audit login can read password
+verifiers again, which an older `readonly_role.sql` causes. Run `f02a_owner.ps1 -Mode restrict` to close it.
 
 This takes a *fresh* dump, restores it into a throwaway container, and compares
 row counts for **all 200 tables** against production. To validate an *older*
@@ -120,13 +128,16 @@ docker rm -f pgrestore
    out loud before proceeding.
 
 ```powershell
-# 1. Preserve the current state first.
-$env:BACKUP_KEEP=0; python -m scripts.backup_railway
+# 1. Preserve the current state first, and wait for "backup finished, exit 0" in backups\backup.log.
+#    The job keeps the 14 newest dumps: copy the one you are going to restore to another folder before you start it.
+Start-ScheduledTask -TaskName 'CRM Railway Backup'
 
 # 2. Restore. --clean --if-exists drops each object before recreating it.
-docker run --rm -v D:\a\crm_agent\backups:/b pgvector/pgvector:pg18 `
+#    It asks for the postgres password. Never put the password in the command: a command line can be read by others.
+docker run --rm -it -v D:\a\crm_agent\backups:/b:ro -v "$env:LOCALAPPDATA\Conscestra:/ca:ro" `
+  -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/ca/railway_pg_root.crt pgvector/pgvector:pg18 `
   pg_restore --no-owner --no-acl --clean --if-exists -j 4 `
-  -d "$env:RAILWAY_DB_URL" /b/railway-XXXX.dump
+  -h <host> -p <port> -U postgres -W -d railway /b/railway-XXXX.dump
 ```
 
 **After the restore, before restarting the app:**
@@ -188,7 +199,8 @@ later with no connection to the restore.
 
 **The dump does not contain this table. Not its rows, and not its definition.**
 
-The backup connects as `crm_readonly`, and on 2026-10-05 the OTP trust boundary
+The backup connected as `crm_readonly` (as `crm_backup` once F02-A is applied; it cannot read this
+table either), and on 2026-10-05 the OTP trust boundary
 revoked `pg_read_all_data` from that role precisely so the audit credential
 could not read the pepper. A table the dump role cannot read cannot be dumped:
 `pg_dump` issues a single `LOCK TABLE` covering its whole dump set before it
@@ -248,6 +260,36 @@ SELECT count(*) FROM auth_secrets WHERE secret_key = 'otp_pepper';          -- 1
 BEGIN; SELECT fn_otp_issue(...); ROLLBACK;   -- must return status 'ok'
 ```
 
+### 4b-1. Recreate the backup login (once F02-A is applied to production)
+
+The dump carries no roles, so a new cluster has no `crm_backup`, and a restore gives `crm_readonly` whatever
+`readonly_role.sql` grants, which includes the password verifiers. As `postgres`, run
+`governance/sql/f02a_backup_principal.sql`, give the role a new password, then run
+`governance/sql/f02a_readonly_without_verifiers.sql`. `python -m scripts.check_backup_scope --target railway` must report HELD.
+
+### 4b-1a. MANDATORY — re-apply the permission files, in this order
+
+A restore strips every permission, and `app_role.sql` then grants the application more than it may have. The files
+below take that back. The order was measured on 2026-12-30 on a restore of a database that held the Stage 1 changes;
+others fail (`definer_public_execute_boundary.sql` stops at a function that a later file closes). Skip a file whose
+name was not in `schema_migrations` in the dump. Run each as `postgres`, with `ON_ERROR_STOP=1`:
+
+1. `REVOKE EXECUTE ON FUNCTION public.fn_erasure_open(text, uuid), public.fn_erasure_close() FROM PUBLIC;`
+   (`erasure_s2_object_creation.sql`, which holds this, must not run twice.)
+2. `readonly_role`, `app_role`, `auth_otp_trust_boundary`
+3. `cancellation_authority`, `cancellation_enforcement`, `cancellation_reversal`, `cancellation_independent_proof`.
+   The last one makes a new key, because the old one is not in the backup, and codes sent before the restore stop working.
+   On a new server it also creates the login `crm_cancel_verifier` without a password. Set one with the owner's tool
+   (`cancel_owner.ps1`, mode `verifier`) and put it in `CANCEL_VERIFIER_PASSWORD`. Until then customers cannot cancel online
+   or by phone, and `/health` shows `cancellation_codes_ready` false
+4. `financial_approval_insert_boundary`, `b3b_approval_integrity_boundary`, `governance_policy_record_tax_evidence`
+5. `b3a_auth_credentials_app_write_scope`, `b3a_f01_auth_owner_retire`
+6. `app_definer_function_grants`, `zi_f3_convert_signup_lead_owner_only`, `definer_public_execute_boundary`
+7. The two `f02a_` files, as described above
+
+Then these must all succeed: `check_definer_boundary`, `check_approval_integrity`, `check_credential_write_scope` and
+`check_backup_scope` (`python -m scripts.<name>`).
+
 ### 4b-2. MANDATORY — close the SECURITY DEFINER boundary before serving
 
 **The dump is taken `--no-owner --no-acl`, so a restored database has no
@@ -275,7 +317,7 @@ which one it used — so there is no doubt which database was checked.
 | Exit | Meaning | Action |
 |---|---|---|
 | **0** | no SECURITY DEFINER function is executable by PUBLIC | proceed to §4c |
-| **1** | at least one is, and each is named | **do not scale the app up.** Run `python -m scripts.migrate`: the chain carries `app_definer_function_grants.sql` and `definer_public_execute_boundary.sql`, which re-establish the named application grants and then close PUBLIC. Measured on a restored database: both apply cleanly with no operator step first, and the check then returns 0. For a function named here that those two do not cover, re-apply the artifact that owns it -- never a blanket grant |
+| **1** | at least one is, and each is named | **do not scale the app up.** Run `python -m scripts.migrate`: the chain carries `app_definer_function_grants.sql` and `definer_public_execute_boundary.sql`, which re-establish the named application grants and then close PUBLIC. They apply cleanly only after the steps in §4b-1a, and the check then returns 0. For a function named here that those two do not cover, re-apply the artifact that owns it -- never a blanket grant |
 | **2** | the check could not run | **do not proceed.** A check that could not run is not a check that passed |
 
 **Exit 0 is required before §4c.** Do not issue a blanket grant to clear a
