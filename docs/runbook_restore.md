@@ -51,7 +51,7 @@ Get-ChildItem D:\a\crm_agent\backups\railway-*.dump |
     Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}, LastWriteTime
 ```
 
-Filenames are `railway-YYYYMMDD-HHMMSS.dump` in **local time**. Cross-check
+Filenames are `railway-YYYYMMDD-HHMMSS.dump` in **UTC**. Cross-check
 against `backups\backup.log`, which records what each run verified — a dump
 whose log entry does not end in `verified: every checked table matches
 production` was never confirmed good.
@@ -61,9 +61,17 @@ production` was never confirmed good.
 Never restore a dump you have not just proved restorable.
 
 ```powershell
-cd D:\a\crm_agent
-python -m scripts.backup_railway
+Start-ScheduledTask -TaskName 'CRM Railway Backup'
 ```
+
+This starts the nightly job now. Once F02-A is applied it connects as `crm_backup`, with the login saved for your
+Windows account, and the last line in `backups\backup.log` is `backup finished, exit 0`. Next to the dump it writes
+`railway-<stamp>.receipt.json`: the login the database reported, the dump's SHA-256 and the comparison.
+
+By hand, `python -m scripts.backup_railway` uses `RAILWAY_DB_URL`, and refuses to contact production unless
+`BACKUP_SSLROOTCERT` names the server's certificate authority (`%LOCALAPPDATA%\Conscestra\railway_pg_root.crt`).
+Exit 2 with a line that starts with `SECURITY:` means that the dump is good but the audit login can read password
+verifiers again, which an older `readonly_role.sql` causes. Run `f02a_owner.ps1 -Mode restrict` to close it.
 
 This takes a *fresh* dump, restores it into a throwaway container, and compares
 row counts for **all 200 tables** against production. To validate an *older*
@@ -120,13 +128,16 @@ docker rm -f pgrestore
    out loud before proceeding.
 
 ```powershell
-# 1. Preserve the current state first.
-$env:BACKUP_KEEP=0; python -m scripts.backup_railway
+# 1. Preserve the current state first, and wait for "backup finished, exit 0" in backups\backup.log.
+#    The job keeps the 14 newest dumps: copy the one you are going to restore to another folder before you start it.
+Start-ScheduledTask -TaskName 'CRM Railway Backup'
 
 # 2. Restore. --clean --if-exists drops each object before recreating it.
-docker run --rm -v D:\a\crm_agent\backups:/b pgvector/pgvector:pg18 `
+#    It asks for the postgres password. Never put the password in the command: a command line can be read by others.
+docker run --rm -it -v D:\a\crm_agent\backups:/b:ro -v "$env:LOCALAPPDATA\Conscestra:/ca:ro" `
+  -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/ca/railway_pg_root.crt pgvector/pgvector:pg18 `
   pg_restore --no-owner --no-acl --clean --if-exists -j 4 `
-  -d "$env:RAILWAY_DB_URL" /b/railway-XXXX.dump
+  -h <host> -p <port> -U postgres -W -d railway /b/railway-XXXX.dump
 ```
 
 **After the restore, before restarting the app:**
@@ -188,7 +199,8 @@ later with no connection to the restore.
 
 **The dump does not contain this table. Not its rows, and not its definition.**
 
-The backup connects as `crm_readonly`, and on 2026-10-05 the OTP trust boundary
+The backup connected as `crm_readonly` (as `crm_backup` once F02-A is applied; it cannot read this
+table either), and on 2026-10-05 the OTP trust boundary
 revoked `pg_read_all_data` from that role precisely so the audit credential
 could not read the pepper. A table the dump role cannot read cannot be dumped:
 `pg_dump` issues a single `LOCK TABLE` covering its whole dump set before it
@@ -247,6 +259,13 @@ SELECT has_table_privilege('crm_readonly','public.auth_secrets','SELECT');  -- f
 SELECT count(*) FROM auth_secrets WHERE secret_key = 'otp_pepper';          -- 1
 BEGIN; SELECT fn_otp_issue(...); ROLLBACK;   -- must return status 'ok'
 ```
+
+### 4b-1. Recreate the backup login (once F02-A is applied to production)
+
+The dump carries no roles, so a new cluster has no `crm_backup`, and a restore gives `crm_readonly` whatever
+`readonly_role.sql` grants, which includes the password verifiers. As `postgres`, run
+`governance/sql/f02a_backup_principal.sql`, give the role a new password, then run
+`governance/sql/f02a_readonly_without_verifiers.sql`. `python -m scripts.check_backup_scope --target railway` must report HELD.
 
 ### 4b-2. MANDATORY — close the SECURITY DEFINER boundary before serving
 

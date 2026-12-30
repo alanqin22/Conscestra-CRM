@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter
@@ -177,10 +178,31 @@ def scan_lines() -> List[str]:
 # before-state so governance undo can reverse it exactly.
 # ============================================================================
 
+def _reformat_only(raw: str) -> Optional[str]:
+    """The same number written in E.164, or None when that is not certain.
+
+    A stored phone also receives one-time codes, so this fix may change how a
+    number is written and never which telephone it reaches. telephony.normalize_phone
+    is best-effort: it drops letters, so "416-555-0123 ext 5" becomes a longer
+    number, and it puts "+" in front of any eight digits. Those are left for a
+    person to correct.
+    """
+    text = (raw or "").strip()
+    if re.fullmatch(r"\+[0-9 ().\-]+", text) and "(0)" not in text:   # "+44 (0)20 ..." is not "+44020..."
+        new = "+" + re.sub(r"\D", "", text)
+    else:
+        # Without a country code, only the North American 3-3-4 grouping is certain:
+        # "20 7946 0018" has ten digits too, and is a London number.
+        m = re.fullmatch(r"(?:1[ .\-]*)?\(?([2-9]\d{2})\)?[ .\-]*([2-9]\d{2})[ .\-]*(\d{4})", text)
+        if not m:
+            return None
+        new = "+1" + "".join(m.groups())
+    return new if re.fullmatch(_E164, new) else None
+
+
 def normalize_phones_sp(p: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize contact/lead phones to E.164 (cap `limit`). Result carries
     before/after per row — the undo contract."""
-    from app.core.telephony import normalize_phone
     limit = min(int(p.get("limit", FIX_LIMIT)), FIX_LIMIT)
     changed, skipped = [], 0
     conn = get_connection()
@@ -197,12 +219,15 @@ def normalize_phones_sp(p: Dict[str, Any]) -> Dict[str, Any]:
                         WHERE {alive} AND COALESCE(phone,'') <> ''
                           AND phone !~ '{_E164}' LIMIT %s""", (remaining,))
                 for rid, phone in cur.fetchall():
-                    norm = normalize_phone(phone)
+                    norm = _reformat_only(phone)
                     if not norm or norm == phone:
                         skipped += 1
                         continue
                     cur.execute(f"UPDATE {table} SET phone=%s, updated_at=now() "
-                                f"WHERE {pk}=%s::uuid", (norm, rid))
+                                f"WHERE {pk}=%s::uuid AND phone=%s", (norm, rid, phone))
+                    if not cur.rowcount:            # edited since it was read
+                        skipped += 1
+                        continue
                     changed.append({"table": table, "id": rid,
                                     "before": phone, "after": norm})
         conn.commit()

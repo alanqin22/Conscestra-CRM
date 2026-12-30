@@ -131,6 +131,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_b3a_f01_auth_owner_retire.py",  # unused auth roles cannot log in or write credentials (B3a-F01)
     "test_b3b_approval_integrity.py",  # crm_app may tighten governance, never loosen it or manufacture an approval (B3b)
     "test_route_authorization_sweep.py",   # every gated route refuses before it runs (B3b-R13)
+    "test_f02a_backup_principal.py",       # the audit login reads no password verifier (F02-A)
     "test_ungated_routes_are_declared.py",  # a route is gated or declared, nested routers included
     "test_ac1b_admin_containment.py",      # routing and anomaly writes need an administrator
     "test_ac1_registrant_containment.py",  # signing up does not grant CRM access

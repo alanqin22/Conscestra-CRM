@@ -144,15 +144,20 @@ def main() -> int:
             # like a working one.
             cur.execute("""SELECT count(*) FROM pg_class c
                              JOIN pg_namespace n ON n.oid = c.relnamespace
-                            WHERE n.nspname='public' AND c.relkind='r'""")
+                            WHERE n.nspname='public' AND c.relkind='r'
+                              AND c.relname <> 'auth_secrets'""")
             total = cur.fetchone()[0]
             cur.execute("""SELECT count(*) FROM pg_class c
                              JOIN pg_namespace n ON n.oid = c.relnamespace
                             WHERE n.nspname='public' AND c.relkind='r'
-                              AND has_table_privilege(%s, c.oid, 'SELECT')""",
+                              AND has_any_column_privilege(%s, c.oid, 'SELECT')
+                              AND c.relname <> 'auth_secrets'""",
                         (ROLE,))
             readable = cur.fetchone()[0]
-            check("can read every public table", readable == total,
+            # auth_secrets is withheld on purpose. check_backup_scope.py checks
+            # that, and the password verifier columns.
+            check("can read every public table except auth_secrets",
+                  readable == total,
                   f"{readable}/{total} readable"
                   + ("" if readable == total
                      else " — a partial view is an audit that cannot tell it is partial"))

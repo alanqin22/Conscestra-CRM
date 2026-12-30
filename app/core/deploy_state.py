@@ -2277,6 +2277,30 @@ _PENDING_B3B_APPROVAL_INTEGRITY = (
     "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
     "application, and not before.")
 
+_PENDING_TAX_EVIDENCE_POLICY = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 on the owner's decision that the "
+    "CFO is accountable for classification.record_tax_evidence, with the CEO as "
+    "escalation authority. The action has no policy row in production, so it "
+    "falls back to the default that names nobody. One additive row; it refuses "
+    "unless exactly one active, eligible CFO is on record. It relaxes nothing: "
+    "the action stays 'owner_release' in approval_execution_modes. Apply in the "
+    "same transaction as b3b_approval_integrity_boundary.sql, after it. Move it "
+    "to REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
+_PENDING_F02A_BACKUP_SCOPE = (
+    "PENDING DEPLOYMENT -- authored 2026-12-30 and rehearsed only on throwaway "
+    "databases, one of them a restore of the 2026-12-30 production dump. In "
+    "production the nightly backup and the audit tools share crm_readonly, so "
+    "the audit login can read every password verifier. "
+    "f02a_backup_principal.sql gives the backup its own login, crm_backup. "
+    "f02a_readonly_without_verifiers.sql then takes the verifier columns away "
+    "from crm_readonly, and refuses to run while crm_backup cannot log in. "
+    "Apply the second only after a nightly backup has succeeded as crm_backup. "
+    "scripts/check_backup_scope.py verifies both. Move each to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
 
 OUT_OF_BAND_SQL: Dict[str, str] = {
     "account_intelligence.sql": _SCHEMA_OOB,
@@ -2443,6 +2467,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "governance_alert_ack_and_disposition.sql": _PENDING_ALERT_DISPOSITION,
     "governance_alert_resolution_required.sql": _PENDING_ALERT_RESOLUTION_REQUIRED,
     "staff_email_ledger_owner_remind_kind.sql": _PENDING_OWNER_REMIND_KIND,
+    "governance_policy_record_tax_evidence.sql": _PENDING_TAX_EVIDENCE_POLICY,
     "governance_policy_generate_invoice.sql": _PENDING_GENERATE_INVOICE_POLICY,
     "a3_financial_state.sql": _PENDING_A3_FINANCIAL_STATE,
     "financial_approval_insert_boundary.sql": _APPLIED_LOCAL_FINANCIAL_APPROVAL_INSERT_BOUNDARY,
@@ -2480,6 +2505,8 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "event_types_voice_learning.sql": _CORRECTION,
     "executive_intelligence.sql": _SCHEMA_OOB,
     "expire_moot_courtesy_tasks.sql": _CORRECTION,
+    "f02a_backup_principal.sql": _PENDING_F02A_BACKUP_SCOPE,
+    "f02a_readonly_without_verifiers.sql": _PENDING_F02A_BACKUP_SCOPE,
     "f915_contact_email_verified.sql": _SCHEMA_OOB,
     "f915_live_names.sql": _SCHEMA_OOB,
     "fix_all_mismatched_invoices.sql": _CORRECTION,
