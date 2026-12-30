@@ -659,9 +659,13 @@ def _sp_kb_publish(p: Dict[str, Any]) -> Any:
 
 def _sp_meeting_book(p: Dict[str, Any]) -> Any:
     """Booking: check the owner's real availability and book the meeting
-    (invite via signed .ics link; email only under AUTOSEND + verified)."""
+    (invite via signed .ics link; email only under AUTOSEND + verified).
+
+    `governed`: on this route the record must be a live lead or a customer with a
+    verified contact, the time must be ahead, and one open meeting per record is
+    the limit. A person using /booking/book is not restricted by these."""
     from app.core import booking
-    return booking.book_sp(p or {})
+    return booking.book_sp(p or {}, governed=True)
 
 
 def _sp_crm_context(p: Dict[str, Any]) -> Any:
@@ -1016,10 +1020,11 @@ CAPABILITIES: Dict[str, Capability] = _reg(
                "send an overdue-invoice payment reminder",
                sp=_sp_email_send_payment_reminder),
     Capability("campaign.winback", "marketing", "/marketing/campaigns", "write",
-               lambda p: "launch a win-back campaign for high-churn customers",
-               "create + launch a win-back marketing campaign (segment defaults "
-               "to churn_band=high; content LLM-drafted with template fallback; "
-               "CASL-gated, drafts unless AUTOSEND). Proposed by the supervisor "
+               lambda p: "draft a win-back campaign for high-churn customers",
+               "draft a win-back marketing campaign (segment defaults to "
+               "churn_band=high; content LLM-drafted with template fallback). "
+               "It is never launched from here and sends nothing: an "
+               "administrator launches the draft. Proposed by the supervisor "
                "on churn spikes; executes on governance approval",
                sp=_sp_campaign_winback,
                params_schema=((), ('segment', 'name', 'goal', 'proposed_by'))),

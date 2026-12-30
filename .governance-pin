@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-e5d387c02e7d1660c5d092c0b53b88e42ae49f4e
+2ed31b2d7b94d626fc9ee96538bb72d91f3278cb
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more

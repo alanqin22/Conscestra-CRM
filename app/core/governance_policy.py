@@ -109,12 +109,12 @@ _MODES_BEFORE_INSTALL: Dict[str, str] = {
     "contact.update_profile": OWNER_RELEASE,
     "campaign.winback": EXECUTIVE,
     "data.normalize_phones": EXECUTIVE,
-    "kb.publish": EXECUTIVE,
+    "kb.publish": OWNER_RELEASE,
     "meeting.book": EXECUTIVE,
     "order.cancel": EXECUTIVE,
     "scoring.activate": EXECUTIVE,
     "tuning.adjust": EXECUTIVE,
-    "sms.send": EXECUTIVE,
+    "sms.send": OWNER_RELEASE,
     "supervisor.emit_hot_leads": EXECUTIVE,
 }
 
@@ -181,6 +181,18 @@ def _load() -> Dict[str, Dict[str, Any]]:
         modes = {}
     _cache.update(at=time.time(), rows=rows, available=avail, modes=modes)
     return rows
+
+
+def decision_mode(action_type: str, params: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
+    """execution_mode() for a person's decision on a pending approval; the same rule
+    as the database's fn_approval_mode. An executive's decision is not the customer's
+    authority to cancel, so an order.cancel that names no verification record needs
+    an owner release."""
+    mode, installed = execution_mode(action_type)
+    if (mode == EXECUTIVE and action_type == "order.cancel"
+            and not str((params or {}).get("verification_id") or "").strip()):
+        return OWNER_RELEASE, installed
+    return mode, installed
 
 
 def execution_mode(action_type: str) -> Tuple[str, bool]:

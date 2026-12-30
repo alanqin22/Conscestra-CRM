@@ -401,9 +401,11 @@ def cancel_campaign(campaign_uuid: str, reason: str = "cancelled") -> Dict[str, 
 def winback_campaign_sp(params: Dict[str, Any]) -> Dict[str, Any]:
     """A2A structured handler for intent 'campaign.winback' — executed when a
     governance-queued proposal is APPROVED (or dispatched by an admin). Creates
-    and launches a win-back campaign for high-churn customers. The approval IS
-    the launch confirmation; real email still additionally requires
-    AGENT_BUS_AUTOSEND=1 (drafts otherwise). Idempotent: one win-back per 7d."""
+    a win-back campaign for high-churn customers and leaves it as a DRAFT. It never
+    launches or sends, even with AGENT_BUS_AUTOSEND=1. An approval of this type is
+    not proof that a named executive decided (the accepted Stage 1 risk G2/G3), so
+    it may not reach a customer. An administrator launches the draft separately
+    (POST /marketing/campaigns/{id}/launch). Idempotent: one win-back per 7d."""
     from datetime import date
     conn = get_connection()
     try:
@@ -431,7 +433,8 @@ def winback_campaign_sp(params: Dict[str, Any]) -> Dict[str, Any]:
         content["subject"], content["body_template"], segment,
         created_by=params.get("proposed_by", "supervisor"),
         subject_b=content.get("subject_b"))
-    launch = launch_campaign(created["campaign_uuid"], confirm=True)
+    launch = {"launched": False, "audience": created["audience_preview"],
+              "note": "draft only; an administrator launches it"}
     return {"status": "ok", "campaign_uuid": created["campaign_uuid"],
             "content_source": content.get("source", "params"),
             "ab_test": created["ab_test"], "launch": launch}

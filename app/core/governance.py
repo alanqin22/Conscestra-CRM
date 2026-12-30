@@ -795,7 +795,7 @@ _ACTION_DESC = {
     "identity.materialize_link": "Physically merge a confirmed duplicate record into "
         "its primary — dependent records are re-pointed and the duplicate is "
         "soft-deleted (undoable).",
-    "campaign.winback": "Create and launch a win-back marketing campaign.",
+    "campaign.winback": "Draft a win-back marketing campaign (nothing is sent).",
     "kb.publish": "Publish a knowledge-base article.",
     "tuning.adjust": "Change a governed model tuning parameter.",
     "scoring.activate": "Activate a trained lead-scoring model version.",
@@ -2208,7 +2208,7 @@ async def approve(approval_uuid: str, decided_by: str = "human",
         return {"ok": False, "refused": "authority", "error": auth["reason"],
                 "status": ap["status"], "approval_uuid": approval_uuid}
     from app.core import governance_policy as gp
-    mode, installed = gp.execution_mode(ap["action_type"])
+    mode, installed = gp.decision_mode(ap["action_type"], ap.get("params"))
     if mode != gp.EXECUTIVE and not installed:
         # No database guard yet, so no release can exist for this type.
         code, text = _CLAIM_REFUSALS["ck_b3b_action_is_owner_run" if mode == gp.BLOCKED

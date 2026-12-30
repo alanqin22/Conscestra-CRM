@@ -245,18 +245,24 @@ def build_ics(activity_id: str, summary: str, start: datetime, end: datetime,
 
 def book(entity_type: str, entity_id: str, start_iso: Optional[str] = None,
          duration_min: int = SLOT_MIN, booked_by: str = "agent",
-         notes: str = "") -> Dict[str, Any]:
+         notes: str = "", governed: bool = False) -> Dict[str, Any]:
     """Book a real meeting: pick/validate the slot, insert the meeting
     activity, post the blackboard note, deliver the invite (AUTOSEND +
     verified address) or task the owner to send it."""
     info = _entity_info(entity_type, entity_id)
     if not info:
         return {"ok": False, "error": f"{entity_type} {entity_id} not found"}
+    if governed and entity_type == "account" and not info.get("verified"):
+        return {"ok": False, "error": "the account has no contact with a verified "
+                                      "email address, so nobody is confirmed to "
+                                      "meet; a person must book this one"}
 
     if start_iso:
         start = datetime.fromisoformat(start_iso)
         if start.tzinfo is None:
             start = start.replace(tzinfo=ET)
+        if governed and start <= datetime.now(timezone.utc):
+            return {"ok": False, "error": "the requested start has passed"}
         end = start + timedelta(minutes=int(duration_min))
         if _conflicts(info["owner_id"], start, end):
             return {"ok": False, "error": "requested slot conflicts with an "
@@ -276,6 +282,20 @@ def book(entity_type: str, entity_id: str, start_iso: Optional[str] = None,
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            if governed:
+                # One at a time per record, so two approvals cannot both find none.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                            (f"meeting.book:{entity_type}:{entity_id}",))
+                cur.execute(
+                    """SELECT activity_id::text FROM activities
+                        WHERE type='meeting' AND related_type=%s AND related_id=%s::uuid
+                          AND status NOT IN ('completed', 'cancelled')
+                          AND COALESCE(end_at, start_at, due_at) > now() LIMIT 1""",
+                    (entity_type, entity_id))
+                dup = cur.fetchone()
+                if dup:
+                    return {"ok": False, "duplicate": True, "activity_id": dup[0],
+                            "error": "an open meeting with this record already exists"}
             cur.execute(
                 """INSERT INTO activities
                      (type, status, subject, description, direction, channel,
@@ -388,13 +408,13 @@ def cancel(activity_id: str, reason: str = "cancelled") -> Dict[str, Any]:
     return {"ok": True, "activity_id": activity_id, "status": "cancelled"}
 
 
-def book_sp(p: Dict[str, Any]) -> Dict[str, Any]:
+def book_sp(p: Dict[str, Any], governed: bool = False) -> Dict[str, Any]:
     """A2A structured handler for meeting.book."""
     et = str(p.get("entity_type") or ("lead" if p.get("lead_id") else "account"))
     eid = str(p.get("entity_id") or p.get("lead_id") or p.get("account_id") or "")
     return book(et, eid, p.get("start"), int(p.get("duration_min", SLOT_MIN)),
                 booked_by=str(p.get("booked_by", "a2a")),
-                notes=str(p.get("notes", "")))
+                notes=str(p.get("notes", "")), governed=governed)
 
 
 # ============================================================================
