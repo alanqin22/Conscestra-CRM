@@ -131,6 +131,9 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_route_authorization_sweep.py",   # every gated route refuses before it runs (B3b-R13)
     "test_cancellation_definer_boundary.py",  # the cancellation functions are not open to everyone
     "test_f02a_backup_principal.py",       # the audit login reads no password verifier (F02-A)
+    "test_cancellation_independent_proof.py",  # crm_app cannot supply the proof behind a cancellation (S1-R18)
+    "test_dsar_export_completeness.py",    # a certified export is complete and about one person
+    "test_identity_exception.py",          # the Stage 1 identity exception ends by itself, with reminders
     "test_ungated_routes_are_declared.py",  # a route is gated or declared, nested routers included
     "test_ac1b_admin_containment.py",      # routing and anomaly writes need an administrator
     "test_ac1_registrant_containment.py",  # signing up does not grant CRM access
