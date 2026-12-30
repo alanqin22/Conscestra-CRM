@@ -1967,9 +1967,9 @@ _CLAIM_REFUSALS = {
         "pending; approve it again once the owner has released it."),
     "ck_b3b_action_is_owner_run": (
         "owner_run",
-        "this change is made directly by the database owner and cannot be "
-        "executed from an approval. Nothing has changed; reject this request "
-        "once the owner has dealt with it."),
+        "this action is not executed from an approval: it is either switched off "
+        "or made directly by the database owner. Nothing has changed; reject "
+        "this request once the owner has dealt with it."),
 }
 
 

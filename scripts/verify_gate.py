@@ -128,6 +128,13 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_b3a_auth_credentials_app_write_scope.py",  # crm_app writes only five credential columns (B3a)
     "test_b3a_f01_auth_owner_retire.py",  # unused auth roles cannot log in or write credentials (B3a-F01)
     "test_b3b_approval_integrity.py",  # crm_app may tighten governance, never loosen it or manufacture an approval (B3b)
+    "test_route_authorization_sweep.py",   # every gated route refuses before it runs (B3b-R13)
+    "test_ungated_routes_are_declared.py",  # a route is gated or declared, nested routers included
+    "test_ac1b_admin_containment.py",      # routing and anomaly writes need an administrator
+    "test_ac1_registrant_containment.py",  # signing up does not grant CRM access
+    "test_sf1_memory_containment.py",      # a guest neither reads nor writes staff memory
+    "test_principal_kinds_and_routes.py",  # no static route is hidden by a parameterised one
+    "test_session_routes_are_gated.py",    # stored sessions cannot be listed or deleted anonymously
     "test_openai_model_parameters.py",     # the request is one the model accepts
     "test_kb_rewrite_language.py",         # a missed question is searched again in English
 ])

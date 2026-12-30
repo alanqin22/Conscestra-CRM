@@ -2693,6 +2693,10 @@ async def health():
         # 'unknown' locally, which is honest — a laptop has no build identity.
         "commit": (os.getenv("RAILWAY_GIT_COMMIT_SHA")
                    or os.getenv("GIT_COMMIT_SHA") or "unknown")[:12],
+        # The whole identifier. A release decision compares this one, exactly;
+        # the short form above is for people and existing monitors.
+        "commit_sha": (os.getenv("RAILWAY_GIT_COMMIT_SHA")
+                       or os.getenv("GIT_COMMIT_SHA") or "unknown"),
         "deployment_id": os.getenv("RAILWAY_DEPLOYMENT_ID", "") or None,
 
         # WHY THE PROCESS MODEL IS REPORTED, for the same reason `commit` is.

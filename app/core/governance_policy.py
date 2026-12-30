@@ -93,17 +93,29 @@ _cache: Dict[str, Any] = {"at": 0.0, "rows": {}, "available": None, "modes": Non
 # (sql/b3b_approval_integrity_boundary.sql). These are the same classifications,
 # used only on a database that does not carry that table yet, so an application
 # released before the database step is not less strict than it will be afterwards.
+# Every permitted type is named. One that is not named needs an owner release,
+# exactly as it does once the table is there.
 EXECUTIVE, OWNER_RELEASE, BLOCKED = "executive", "owner_release", "blocked"
 _MODES_BEFORE_INSTALL: Dict[str, str] = {
     "policy.widen": BLOCKED,
+    "data.merge_contacts": BLOCKED,
     "data.erase_record": OWNER_RELEASE,
     "accounting.generate_invoice": OWNER_RELEASE,
     "supervisor.emit_dunning": OWNER_RELEASE,
     "quote.generate": OWNER_RELEASE,
     "email.send_payment_reminder": OWNER_RELEASE,
     "identity.materialize_link": OWNER_RELEASE,
-    "data.merge_contacts": OWNER_RELEASE,
+    "classification.record_tax_evidence": OWNER_RELEASE,
     "contact.update_profile": OWNER_RELEASE,
+    "campaign.winback": EXECUTIVE,
+    "data.normalize_phones": EXECUTIVE,
+    "kb.publish": EXECUTIVE,
+    "meeting.book": EXECUTIVE,
+    "order.cancel": EXECUTIVE,
+    "scoring.activate": EXECUTIVE,
+    "tuning.adjust": EXECUTIVE,
+    "sms.send": EXECUTIVE,
+    "supervisor.emit_hot_leads": EXECUTIVE,
 }
 
 
@@ -173,12 +185,12 @@ def _load() -> Dict[str, Dict[str, Any]]:
 
 def execution_mode(action_type: str) -> Tuple[str, bool]:
     """(mode, installed). `installed` is False when the database has no
-    approval_execution_modes table; then the classifications above apply. With the
-    table, a type that has no row needs an owner release, as the database rules."""
+    approval_execution_modes table; then the classifications above apply. In both
+    cases a type nobody has classified needs an owner release."""
     _load()
     modes = _cache["modes"]
     if modes is None:
-        return _MODES_BEFORE_INSTALL.get(action_type, EXECUTIVE), False
+        return _MODES_BEFORE_INSTALL.get(action_type, OWNER_RELEASE), False
     return modes.get(action_type, OWNER_RELEASE), True
 
 
