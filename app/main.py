@@ -214,6 +214,60 @@ def _run_generate_pipeline_opportunities() -> None:
         logger.error(f"[PipelineGen] Scheduled job failed: {exc}", exc_info=True)
 
 
+def demo_pipeline_jobs_enabled() -> bool:
+    """Whether the two demonstration pipeline jobs may run. Off unless
+    DEMO_PIPELINE_JOBS_ENABLED=1."""
+    return os.getenv("DEMO_PIPELINE_JOBS_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _register_demo_pipeline_jobs(scheduler, cron) -> list:
+    """Register the nightly deal advancer and the deal generator, and return
+    the ids registered.
+
+    BOTH ARE DEMONSTRATION MACHINERY, AND BOTH ARE OFF BY DEFAULT.
+
+    `fn_advance_opportunity_stages` moves EVERY open deal to its next stage by
+    elapsed time alone. A deal that has been in negotiation for 14 days is
+    closed at random, about 80% as won. `generate_pipeline_opportunities`
+    inserts invented deals. Neither can tell a generated deal from a real one,
+    so on a database that holds a real deal the advancer records a win or a
+    loss that nobody decided.
+
+    The switch is separate from DEMO_ORDER_JOBS_ENABLED because the order jobs
+    also issue invoices, and enabling one must not enable the other. See
+    _register_demo_order_jobs for why the caller passes `cron`.
+
+    Paid deals do not depend on the advancer: the payment trigger sets their
+    stage and status itself.
+    """
+    if not demo_pipeline_jobs_enabled():
+        logger.info("[Scheduler] demonstration pipeline jobs are OFF "
+                    "(advance_opportunity_stages, "
+                    "generate_pipeline_opportunities). "
+                    "Set DEMO_PIPELINE_JOBS_ENABLED=1 to run them on a "
+                    "demonstration dataset.")
+        return []
+    scheduler.add_job(
+        _run_advance_opportunity_stages,
+        trigger=cron(hour=22, minute=0),          # 10:00 PM ET
+        id="advance_opportunity_stages",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    scheduler.add_job(
+        _run_generate_pipeline_opportunities,
+        trigger=cron(hour=22, minute=20),         # 10:20 PM ET
+        id="generate_pipeline_opportunities",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    logger.info("[Scheduler] demonstration pipeline jobs are ON "
+                "(DEMO_PIPELINE_JOBS_ENABLED=1) — deals advance 22:00 ET | "
+                "deals seed 22:20 ET")
+    return ["advance_opportunity_stages", "generate_pipeline_opportunities"]
+
+
 # Auto-sweep runs live (snooze is non-destructive & reversible). Flip to True
 # to have the scheduled run only preview (log what it *would* snooze) instead.
 ACTIVITIES_SWEEP_DRY_RUN = False
@@ -1005,13 +1059,9 @@ async def lifespan(app: FastAPI):
         # Jobs are staggered within the 22:xx ET hour so the "advance" passes
         # run before the "seed" passes (age existing rows forward, then add new),
         # and concurrent writes to the same tables don't collide.
-        _scheduler.add_job(
-            _run_advance_opportunity_stages,
-            trigger=CronTrigger(hour=22, minute=0),  # 10:00 PM ET — advance opp pipeline
-            id="advance_opportunity_stages",
-            replace_existing=True,
-            misfire_grace_time=3600,
-        )
+        # The two demonstration pipeline jobs are registered only when
+        # DEMO_PIPELINE_JOBS_ENABLED=1. See _register_demo_pipeline_jobs.
+        _register_demo_pipeline_jobs(_scheduler, CronTrigger)
         # The two demonstration order jobs are registered only when
         # DEMO_ORDER_JOBS_ENABLED=1. See _register_demo_order_jobs.
         _register_demo_order_jobs(_scheduler, CronTrigger)
@@ -1026,13 +1076,6 @@ async def lifespan(app: FastAPI):
             _run_complete_settled_activities,
             trigger=CronTrigger(hour=22, minute=12), # 10:12 PM ET — close milestone records whose invoice/order settled
             id="complete_settled_activities",
-            replace_existing=True,
-            misfire_grace_time=3600,
-        )
-        _scheduler.add_job(
-            _run_generate_pipeline_opportunities,
-            trigger=CronTrigger(hour=22, minute=20), # 10:20 PM ET — seed 3-5 new pipeline opps
-            id="generate_pipeline_opportunities",
             replace_existing=True,
             misfire_grace_time=3600,
         )
@@ -1537,7 +1580,7 @@ async def lifespan(app: FastAPI):
             logger.info("[Scheduler] built but not started (HA follower) — "
                         "will start on promotion")
         else:
-            # A CURATED summary of 9 of the 36 jobs, not a manifest — it exists
+            # A CURATED summary of the jobs that always run, not a manifest — it exists
             # so the nightly chain can be read in order at a glance. Every time
             # printed here is checked against the real trigger by
             # tests/test_scheduler_banner.py, because a summary that drifts
@@ -1551,9 +1594,9 @@ async def lifespan(app: FastAPI):
             # other entry here is daily.
             logger.info(
                 "[Scheduler] Started (America/New_York) — "
-            "opps advance 22:00 ET | lead rescore 22:00 ET (Mon) | "
+            "lead rescore 22:00 ET (Mon) | "
             "activity sweep 22:10 ET | "
-            "pipeline seed 22:20 ET | overdue-invoice emit 22:25 ET | "
+            "overdue-invoice emit 22:25 ET | "
             "hot-lead emit 22:30 ET | supervisor tick 9/12/15/18 ET (Mon-Fri)"
         )
     except ImportError:

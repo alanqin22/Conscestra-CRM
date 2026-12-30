@@ -1239,7 +1239,10 @@ def _kb_answer(sess: Dict[str, Any], heard: str,
         # 11/12 for English — the embedding model already puts a Mandarin
         # question next to the English article that answers it. A translation
         # hop would buy no recall and would add a whole LLM round trip to the
-        # one turn where the caller is listening to silence.
+        # one turn where the caller is listening to silence. That measurement
+        # was of ranking. The answerability limit came later and refuses some
+        # of those matches, so a question that finds nothing is reworded in
+        # English by rag_block and searched once more.
         kb = knowledge.rag_block("", heard, gap_channel="voice",
                                  audience=audience)
         resp = _get_llm(tier="lite").invoke(

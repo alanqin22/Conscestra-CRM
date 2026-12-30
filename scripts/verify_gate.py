@@ -68,6 +68,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_public_chat_limiter_address.py",  # limiters key on the visitor
     "test_session_credential_revalidation.py",  # revocation is immediate
     "test_demo_order_jobs_gate.py",        # demo order jobs are opt-in
+    "test_demo_pipeline_jobs_gate.py",     # demo pipeline jobs are opt-in
     "test_scheduler_banner.py",            # the banner claims no time that does not fire
     "test_schema_drift_rules.py",          # R-17/R-18 drift checker
     "test_profile_change_audit.py",        # R-13
@@ -127,6 +128,8 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_b3a_auth_credentials_app_write_scope.py",  # crm_app writes only five credential columns (B3a)
     "test_b3a_f01_auth_owner_retire.py",  # unused auth roles cannot log in or write credentials (B3a-F01)
     "test_b3b_approval_integrity.py",  # crm_app may tighten governance, never loosen it or manufacture an approval (B3b)
+    "test_openai_model_parameters.py",     # the request is one the model accepts
+    "test_kb_rewrite_language.py",         # a missed question is searched again in English
 ])
 
 
