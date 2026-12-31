@@ -63,7 +63,7 @@ The dump holds no login, owner or permission. Beside it are
 railway-<stamp>.permissions.json (what production had, names only, never a
 password) and .permissions.sql (one transaction that rebuilds it on a restored
 database; the restore check has run it and compared the result). A login it
-creates has no password until somebody sets one.
+creates has no password and stays closed (NOLOGIN) until somebody opens it.
 
 THE RECEIPT
 -----------
@@ -74,8 +74,9 @@ the restore comparison and to the monitor's answer.
 THE SECOND COPY
 ---------------
 BACKUP_MIRROR_DIR, if set, receives the dump, both permission files and the final
-receipt: all four, read back and compared, or none. second_copy.json says how the
-last attempt went.
+receipt: all four, read back and compared, or none. A set that is not complete goes
+to a folder "incomplete" there. second_copy.json says how the last attempt went. A
+newest complete copy older than BACKUP_MIRROR_MAX_AGE_HOURS (24) raises an alarm.
 """
 
 from __future__ import annotations
@@ -120,6 +121,7 @@ _load_settings()
 
 BACKUP_DIR = Path(os.getenv("BACKUP_DIR", str(ROOT / "backups")))
 KEEP = int(os.getenv("BACKUP_KEEP", "14"))
+MIRROR_MAX_AGE_HOURS = float(os.getenv("BACKUP_MIRROR_MAX_AGE_HOURS", "24"))
 SCRATCH_DB = os.getenv("BACKUP_SCRATCH_DB", "restore_drill")
 
 # Schemas the dump deliberately skips, and the ceiling that keeps that decision
@@ -387,26 +389,73 @@ def _stderr_excerpt(text: str, head: int = 1200, tail: int = 400) -> str:
     return f"{text[:head]}\n  ... {omitted} characters omitted ...\n{text[-tail:]}"
 
 
+KEEP_INCOMPLETE = 3
+
+
+def _complete(dump: Path) -> bool:
+    """Is this a whole, proven backup: four files, a receipt that says the data and the
+    permissions were restored and matched, and files that agree with that receipt?
+
+    The dump itself is compared by size. Its digest was checked when it was written
+    and when it was copied, and is checked again before any recovery; reading every
+    old dump each night would not add to that."""
+    receipt, as_json, as_sql = _companions(dump)
+    try:
+        r = json.loads(receipt.read_text(encoding="utf-8"))
+        p = r["permissions"]
+        return bool(r["dump"] == dump.name and r["mismatched"] == [] and r["archive_unchanged"] is True
+                    and p["rebuilt"] is True and p["problem"] is None and dump.stat().st_size == r["archive_bytes"] > 0
+                    and _sha256(as_json) == p["json_sha256"] and _sha256(as_sql) == p["sql_sha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _prunable(directory: Path) -> tuple:
     """Split the dumps in a directory into (beyond retention, empty leftovers).
 
-    Retention previously sorted every railway-*.dump by filename and kept the
-    last KEEP names. A failed run leaves a dated zero-byte file behind, because
-    pg_dump creates its output file before it knows whether it can proceed, so
-    sixteen empty dumps sorted ahead of every real one. The first successful
-    run would have deleted all fourteen surviving backups and retained the
-    empty files.
+    Only complete sets count toward KEEP, so nothing else can displace one: on
+    2026-12-31 a review showed three-file sets pushing out the last complete one.
 
-    Retention now applies only to dumps that contain data, ordered by
-    modification time, so an artifact that is not a backup can never displace
-    one that is. Empty files are reported separately and always removed.
+      complete      the newest KEEP stay
+      incomplete    the newest KEEP_INCOMPLETE stay, for diagnosis or an emergency
+      older script  a dump with no receipt and no permission files. The script before
+                    this one checked its data but wrote no proof. It stays until KEEP
+                    complete sets newer than it exist
+
+    Order is the time in the name, which a copy does not change. Empty files are
+    never backups (sixteen of them once sorted ahead of every real dump); they are
+    reported separately and always removed.
     """
-    dumps = list(directory.glob("railway-*.dump"))
-    empty = sorted(f for f in dumps if f.stat().st_size == 0)
-    usable = sorted((f for f in dumps if f.stat().st_size > 0),
-                    key=lambda f: f.stat().st_mtime)
-    beyond = usable[:-KEEP] if KEEP else []
+    dumps = sorted(directory.glob("railway-*.dump"), key=lambda f: f.name)
+    empty = [f for f in dumps if f.stat().st_size == 0]
+    whole, older, partial = [], [], []
+    for f in dumps:
+        if f in empty:
+            continue
+        if _complete(f):
+            whole.append(f)
+        elif any(c.exists() for c in _companions(f)):
+            partial.append(f)
+        else:
+            older.append(f)
+    beyond = whole[:-KEEP] if KEEP else []
+    beyond += partial[:-KEEP_INCOMPLETE]
+    if KEEP and len(whole) >= KEEP:
+        beyond += [f for f in older if f.name < whole[-KEEP].name]
     return beyond, empty
+
+
+def _prune(directory: Path) -> int:
+    old, empty = _prunable(directory)
+    for f in old + empty:
+        f.unlink()
+        for c in _companions(f):
+            c.unlink(missing_ok=True)
+    if old:
+        print(f"  pruned {len(old)} dump(s) in {directory.name}; the {KEEP} newest complete sets stay")
+    if empty:
+        print(f"  removed {len(empty)} zero-byte file(s) left by a failed run")
+    return len(old)
 
 
 def _assert_excluded_are_empty(conn) -> None:
@@ -710,16 +759,17 @@ _PROBE = {"TABLE": "to_regclass", "SEQUENCE": "to_regclass", "ROUTINE": "to_regp
 
 
 def _permissions_to_sql(f, source):
-    """One transaction that gives a restored database exactly the recorded logins, owners and permissions. New logins get NO password.
+    """One transaction that gives a restored database exactly the recorded logins, owners and permissions. New logins get NO password,
+    and no login but postgres may be used: which ones were open is in the record ("login"), and opening them is a decision after the security check.
     Recorded objects the restored database lacks are reported; objects it has that were not recorded are reported and closed to everybody."""
-    o = ["-- Generated from %s. Run as postgres on a RESTORED database, never on production." % source, "\\set ON_ERROR_STOP on", "\\o /dev/null", "BEGIN;",
+    o = ["-- Generated from %s. Run as postgres on a RESTORED database, never on production. Every login stays closed." % source, "\\set ON_ERROR_STOP on", "\\o /dev/null", "BEGIN;",
          "SET LOCAL search_path = pg_catalog, pg_temp;", "SET LOCAL client_min_messages = notice;", "CREATE TEMP TABLE p_known(kind text, obj text, PRIMARY KEY (kind, obj)) ON COMMIT DROP;",
          "CREATE FUNCTION pg_temp.p(k text, o text, present boolean, stmts text[]) RETURNS void LANGUAGE plpgsql AS $p$ DECLARE s text; BEGIN INSERT INTO pg_temp.p_known VALUES (k, o); "
          "IF NOT present THEN RAISE NOTICE 'not in this backup: % %', k, o; RETURN; END IF; FOREACH s IN ARRAY stmts LOOP EXECUTE s; END LOOP; END $p$;"]
     names = [r["role"] for r in f["roles"]]
     for r in f["roles"]:
         n = r["role"]
-        flags = " ".join((a if r[k] else "NO" + a) for a, k in (("LOGIN", "login"), ("SUPERUSER", "superuser"), ("INHERIT", "inherit"), ("CREATEROLE", "createrole"), ("CREATEDB", "createdb"), ("REPLICATION", "replication"), ("BYPASSRLS", "bypassrls")))
+        flags = "NOLOGIN " + " ".join((a if r[k] else "NO" + a) for a, k in (("SUPERUSER", "superuser"), ("INHERIT", "inherit"), ("CREATEROLE", "createrole"), ("CREATEDB", "createdb"), ("REPLICATION", "replication"), ("BYPASSRLS", "bypassrls")))
         o.append("DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN CREATE ROLE %s; RAISE NOTICE 'login created without a password: %%', %s; END IF; END $r$;" % (_lit(n), _ident(n), _lit(n)))
         if n != "postgres":
             o.append("ALTER ROLE %s %s CONNECTION LIMIT %d;" % (_ident(n), flags, r["connlimit"]))
@@ -785,6 +835,11 @@ def _carried(facts: dict) -> dict:
     return {k: [r for r in rows if kept(r)] for k, rows in facts.items()}
 
 
+def _closed(facts: dict) -> dict:
+    """What the SQL must produce: the record with every login but postgres closed."""
+    return dict(facts, roles=[r if r["role"] == "postgres" else dict(r, login=False) for r in facts["roles"]])
+
+
 # Security settings that exist in PostgreSQL but not in the record. Each row found is
 # named in the receipt, so that nobody takes "identical" to mean more than the
 # categories in _PERMISSION_SQL. Rebuilding them is work for a person.
@@ -822,6 +877,12 @@ def _record_permissions(production) -> tuple:
     # Released as well: a snapshot cannot be exported while a savepoint is open.
     production("ROLLBACK TO SAVEPOINT permissions; RELEASE SAVEPOINT permissions; SELECT 1")
     return result
+
+
+def _stamp_time(name):
+    """The time in a backup's name, or None."""
+    m = re.fullmatch(r"railway-(\d{8}-\d{6})\.dump", name or "")
+    return datetime.strptime(m[1], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() if m else None
 
 
 def _companions(dump: Path) -> list:
@@ -1021,7 +1082,7 @@ def main() -> int:
         if facts:
             try:
                 psql(rebuild)
-                left = _permissions_diff(_carried(facts), _carried(_permissions(
+                left = _permissions_diff(_closed(_carried(facts)), _carried(_permissions(
                     lambda sql: psql("SET search_path = pg_catalog, pg_temp;\n" + sql))))
                 if left:
                     problem = f"the record does not rebuild them, {len(left)} difference(s), first: {left[0]}"
@@ -1038,22 +1099,13 @@ def main() -> int:
                    archive_unchanged=_sha256(dump) == receipt["archive_sha256"], dump_seconds=round(dump_s, 1),
                    restore_seconds=round(restore_s, 1))
 
-    old, empty = _prunable(BACKUP_DIR)
-    for f in old + empty:
-        f.unlink()
-        for c in _companions(f):
-            c.unlink(missing_ok=True)
-    if old:
-        print(f"\npruned {len(old)} dump(s) beyond the {KEEP} most recent")
-    if empty:
-        print(f"  removed {len(empty)} zero-byte file(s) left by a failed run")
-
     if bad:
         print(f"\nRESTORE VERIFICATION FAILED on: {', '.join(bad)}")
         print("  The dump exists but does not reproduce production. Do not")
         print("  treat it as a backup until this is explained.")
         receipt["monitor"] = {"reported": "fail", "http": _ping(False, f"restore verification failed on: {', '.join(bad)}")}
         _save_receipt(dump, receipt)
+        _prune(BACKUP_DIR)
         return 1
     print(f"\nverified: every checked table matches production")
     if EXCLUDE_TABLES:
@@ -1075,10 +1127,12 @@ def main() -> int:
     if wrong:
         receipt["monitor"] = {"reported": "fail", "http": _ping(False, "the backup is verified, but " + "; ".join(wrong))}
         _save_receipt(dump, receipt)
+        _prune(BACKUP_DIR)
         _mirror(dump)
         return 2
     receipt["monitor"] = {"reported": "ok", "http": _ping(True, f"verified {len(want)} tables; restore {restore_s:.1f}s")}
     _save_receipt(dump, receipt)
+    _prune(BACKUP_DIR)                      # after the receipt: without it this backup is not complete yet
     _mirror(dump)
     return 0
 
@@ -1103,7 +1157,7 @@ def _guarded() -> int:
     return code
 
 
-def _ping(ok, detail: str = ""):
+def _ping(ok, detail: str = "", url: str = ""):
     """Tell a dead-man's-switch service this run finished, and how.
 
     The backup verifies itself thoroughly and then tells nobody. Every failure
@@ -1120,7 +1174,7 @@ def _ping(ok, detail: str = ""):
 
     Never raises. A monitoring call that can break a backup is a bad trade.
     Returns the monitor's HTTP status, or None when it was not reached."""
-    base = os.getenv("BACKUP_PING_URL", "").strip()
+    base = url or os.getenv("BACKUP_PING_URL", "").strip()
     if not base:
         return None
     url = base.rstrip("/") + {True: "", False: "/fail"}.get(ok, "/log")
@@ -1146,7 +1200,7 @@ def _copy_checked(files: list, dest: Path) -> dict:
     beside its receipt is a complete set."""
     for stale in dest.glob("railway-*.copying"):
         stale.unlink()
-    made = {}
+    made, placed = {}, []
     try:
         for f in files:
             want, tmp = _sha256(f), dest / (f.name + ".copying")
@@ -1158,9 +1212,10 @@ def _copy_checked(files: list, dest: Path) -> dict:
             made[f] = want
         for f in files:
             os.replace(dest / (f.name + ".copying"), dest / f.name)
+            placed.append(dest / f.name)
     except BaseException:
-        for f in files:
-            (dest / (f.name + ".copying")).unlink(missing_ok=True)
+        for f in [dest / (f.name + ".copying") for f in files] + placed:
+            f.unlink(missing_ok=True)
         raise
     return {f.name: d for f, d in made.items()}
 
@@ -1176,13 +1231,19 @@ def _mirror(dump_path: Path) -> None:
     The result is reported on its own, never as a failure of the local backup: an
     external disk that happens to be unplugged is a normal Tuesday, and turning that
     into a backup failure would train someone to ignore backup failures. It goes to
-    the log, to second_copy.json beside the backups, and to the monitor as a note
-    that changes no alarm. The staleness is what matters, so the age of the newest
-    complete copy is always printed."""
+    the log, to second_copy.json beside the backups, and to the monitor as a note. The staleness is what matters: when the newest
+    complete copy is older than BACKUP_MIRROR_MAX_AGE_HOURS, the monitor is told so as
+    a failure, with the action to take. BACKUP_MIRROR_PING_URL, if set, is a monitor
+    for the second copy alone."""
     target = os.getenv("BACKUP_MIRROR_DIR", "").strip()
     if not target:
         return
     dest, status = Path(target), {"dump": dump_path.name, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": {}}
+    try:            # what the drive held when it was last connected
+        before = json.loads((BACKUP_DIR / "second_copy.json").read_text(encoding="utf-8"))
+        seen = {k: before[k] for k in ("newest", "count") if before.get(k)}
+    except (OSError, ValueError, TypeError, AttributeError):
+        seen = {}
     receipt, as_json, as_sql = _companions(dump_path)
     files = [f for f in (dump_path, as_json, as_sql, receipt) if f.exists()]
     missing = [f.name for f in (dump_path, as_json, as_sql, receipt) if not f.exists()]
@@ -1193,37 +1254,50 @@ def _mirror(dump_path: Path) -> None:
                   f"(external drive not connected?). The off-site copy is NOT "
                   f"up to date.")
         else:
-            dest.mkdir(parents=True, exist_ok=True)
-            status["files"] = _copy_checked(files, dest)
-            status["state"] = "INCOMPLETE" if missing else "COMPLETE"
+            # A set that cannot recover the system by itself goes to a folder of its own.
+            # It may still save the data in an emergency, and it can displace nothing.
+            whole_set = not missing and _complete(dump_path)
+            folder = dest if whole_set else dest / "incomplete"
+            folder.mkdir(parents=True, exist_ok=True)
+            status["files"] = _copy_checked(files, folder)
+            if whole_set and not _complete(dest / dump_path.name):
+                raise OSError("the copy is not a complete set")
+            status["state"] = "COMPLETE" if whole_set else "INCOMPLETE"
             # Mirror the retention policy too, or the second copy grows forever.
-            # The same rule applies: an empty file must never displace a backup.
-            old, empty = _prunable(dest)
-            for f in old + empty:
-                f.unlink()
-                for c in _companions(f):
-                    c.unlink(missing_ok=True)
-            if old:
-                print(f"  pruned {len(old)} old mirror copy/copies")
-            print(f"\nmirrored to {dest}: {len(files)} files, every copy read back and identical"
-                  + (f"\nMIRROR INCOMPLETE — not there: {', '.join(missing)}" if missing else ""))
+            _prune(dest)
+            _prune(dest / "incomplete")
+            print(f"\nmirrored to {folder}: {len(files)} files, every copy read back and identical"
+                  + (f"\nMIRROR INCOMPLETE — this set cannot recover the system by itself{'; not there: ' + ', '.join(missing) if missing else ''}" if not whole_set else ""))
     except Exception as exc:                                    # noqa: BLE001
         status["state"] = "FAILED"
         status["reason"] = f"{type(exc).__name__}: {exc}"[:300]
         print(f"\nMIRROR FAILED — the off-site copy is NOT up to date: "
               f"{type(exc).__name__}: {exc}")
     try:
-        whole = [d for d in dest.glob("railway-*.dump") if all(c.exists() for c in _companions(d))] if dest.exists() else []
-        newest = max((d.stat().st_mtime for d in whole), default=0)
-        status["newest_complete_copy_hours"] = round((time.time() - newest) / 3600, 1) if newest else None
+        whole = sorted(d.name for d in dest.glob("railway-*.dump") if _complete(d)) if dest.exists() else []
+        if whole:
+            seen["newest"], seen["count"] = whole[-1], len(whole)
+        newest = _stamp_time(seen.get("newest"))
+        status.update(newest=seen.get("newest"), count=seen.get("count", 0))
+        age = status["newest_complete_copy_hours"] = round((time.time() - newest) / 3600, 1) if newest else None
+        status["alarm"] = age is None or age > MIRROR_MAX_AGE_HOURS
         status["missing"] = missing
-        print(f"  complete copies there: {len(whole)}" + (f", newest {status['newest_complete_copy_hours']}h old" if newest else ""))
+        print(f"  complete copies: {status['count']}" + ("" if dest.exists() else " when last seen") + (f", newest {status['newest_complete_copy_hours']}h old" if newest else ""))
         tmp = BACKUP_DIR / "second_copy.json.tmp"
         tmp.write_text(json.dumps(status, indent=1), encoding="utf-8", newline="\n")
         os.replace(tmp, BACKUP_DIR / "second_copy.json")
     except Exception as exc:                                    # noqa: BLE001
         print(f"  the state of the second copy could not be recorded: {type(exc).__name__}")
-    _ping("log", f"second copy of {dump_path.name}: {status['state']}")
+    # A copy that is too old is an alarm somebody must act on; one missed night is not.
+    # With a monitor of its own the alarm also comes when this computer is off.
+    age, own = status.get("newest_complete_copy_hours"), os.getenv("BACKUP_MIRROR_PING_URL", "").strip()
+    stale = status.get("alarm", True)
+    text = (f"second copy of {dump_path.name}: {status['state']}. Newest complete copy: "
+            + ("none" if age is None else f"{age} hours old") + f" (limit {MIRROR_MAX_AGE_HOURS:g}).")
+    if stale:
+        text = "The backup on this computer is good, but there is no recent complete copy elsewhere. Connect the external drive before the next backup. " + text
+        print(f"\nALARM: {text}")
+    _ping(False if stale else True if own and status["state"] == "COMPLETE" else "log", text, own)
 
 
 if __name__ == "__main__":                                   # pragma: no cover

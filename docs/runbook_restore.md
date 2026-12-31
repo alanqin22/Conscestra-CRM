@@ -162,7 +162,7 @@ Once the F02-A backup is installed, each backup is a set of four files that belo
 |---|---|
 | `railway-<stamp>.dump` | the data |
 | `railway-<stamp>.permissions.json` | logins, owners and permissions of that moment, names only |
-| `railway-<stamp>.permissions.sql` | rebuilds them; the nightly restore check has run it and compared the result |
+| `railway-<stamp>.permissions.sql` | rebuilds them, with every login closed; the nightly restore check has run it and compared the result |
 | `railway-<stamp>.receipt.json` | digests of the other three, and what was verified |
 
 Recover with the recovery kit (`recover_owner.ps1`, kept with the backups). It:
@@ -174,9 +174,22 @@ Recover with the recovery kit (`recover_owner.ps1`, kept with the backups). It:
 4. ends every old sign-in, reset link and code;
 5. **checks the security of the result, and keeps every application login closed until all rules hold.** A backup
    restores the permissions of the day it was taken. If a protection was added later, it is missing, and the kit
-   says which one. Apply it with its approved tool as `postgres`, then run the kit with `-Mode check`.
+   says which one. Apply it with its approved tool as `postgres`, then run the kit with `-Mode check`;
+6. opens only the logins that were open when the backup was made. A login that was disabled then stays disabled.
+
+`railway-<stamp>.permissions.sql` creates every login except `postgres` with `NOLOGIN`, also when it is run by hand.
+Do not open a login before the checks have passed. Older sets, whose file still contains `LOGIN`, are refused by the kit.
 
 New logins have no password. Set one for each at a hidden prompt, then start the application.
+
+**Which sets are kept.** Complete and incomplete sets are counted separately, on this computer and on the second drive.
+The newest `BACKUP_KEEP` complete sets stay. At most three incomplete ones stay beside them, for diagnosis; on the second
+drive they are in `incomplete\`. A failed night therefore never removes a complete set. A set is complete only when all four files
+match the receipt and the restore check found no difference.
+
+**The second drive.** `BACKUP_MIRROR_DIR` names the folder. When its newest complete copy is older than
+`BACKUP_MIRROR_MAX_AGE_HOURS` (24 unless set), or there is none, the monitor reports a failure that says to connect the drive.
+`BACKUP_MIRROR_PING_URL`, if set, sends that to a monitor of its own.
 
 Sections 4b-1a and 4b-2 are the manual route for a dump without its permission files.
 
