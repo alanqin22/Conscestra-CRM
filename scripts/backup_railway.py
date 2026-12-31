@@ -57,11 +57,25 @@ container's memory. It is not an argument, not an environment variable and not i
 than this process's environment; and messages are redacted before they are
 printed. Of .env, only the BACKUP_* settings are read with --login-file.
 
+THE PERMISSIONS
+---------------
+The dump holds no login, owner or permission. Beside it are
+railway-<stamp>.permissions.json (what production had, names only, never a
+password) and .permissions.sql (one transaction that rebuilds it on a restored
+database; the restore check has run it and compared the result). A login it
+creates has no password until somebody sets one.
+
 THE RECEIPT
 -----------
 Beside each dump: railway-<stamp>.receipt.json. It ties the archive's SHA-256 to
 this run, to the login the DATABASE reported for the session that dumped it, to
 the restore comparison and to the monitor's answer.
+
+THE SECOND COPY
+---------------
+BACKUP_MIRROR_DIR, if set, receives the dump, both permission files and the final
+receipt: all four, read back and compared, or none. second_copy.json says how the
+last attempt went.
 """
 
 from __future__ import annotations
@@ -616,6 +630,204 @@ def _counts(query, tables=None) -> dict:
     return out
 
 
+# ── permissions ─────────────────────────────────────────────────────────────
+# The dump is taken with --no-owner --no-acl, so it says nothing about who may do
+# what. A blanket GRANT after a restore would undo every restriction production
+# has: on 2026-12-31 a rehearsal showed the application could then change the audit
+# log and stored passwords. Each backup therefore records logins, owners and
+# permissions beside the dump, from the same snapshot, and the restore check
+# proves that the record rebuilds them.
+#
+# Names only: no row of any table, no password and no function text. A setting
+# outside _SAFE_SETTINGS is named without its value.
+_SAFE_SETTINGS = ("search_path", "default_transaction_read_only", "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout")
+_P_NS = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)'"
+_P_X = "CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(x.grantee)::text END AS grantee, x.privilege_type AS priv, x.is_grantable AS opt"
+_P_REL = "pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.relname)"
+_PERMISSION_SQL = {
+ "roles": """SELECT r.rolname::text AS role, r.rolcanlogin AS login, r.rolsuper AS superuser, r.rolinherit AS inherit, r.rolcreaterole AS createrole,
+        r.rolcreatedb AS createdb, r.rolreplication AS replication, r.rolbypassrls AS bypassrls, r.rolconnlimit AS connlimit
+   FROM pg_catalog.pg_roles r WHERE r.rolname !~ '^pg_' ORDER BY 1""",
+ "members": """SELECT g.rolname::text AS role, m.rolname::text AS member, a.admin_option AS admin, a.inherit_option AS inherit, a.set_option AS set
+   FROM pg_catalog.pg_auth_members a JOIN pg_catalog.pg_roles g ON g.oid = a.roleid JOIN pg_catalog.pg_roles m ON m.oid = a.member
+  WHERE m.rolname !~ '^pg_' ORDER BY 1, 2, 3, 4, 5""",
+ "settings": """SELECT pg_catalog.pg_get_userbyid(s.setrole)::text AS role, s.setdatabase <> 0 AS this_db, pg_catalog.split_part(c.v, '=', 1) AS name,
+        CASE WHEN pg_catalog.split_part(c.v, '=', 1) = ANY(ARRAY[@SAFE@]) THEN pg_catalog.substr(c.v, pg_catalog.strpos(c.v, '=') + 1) END AS value
+   FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL pg_catalog.unnest(s.setconfig) AS c(v)
+  WHERE s.setrole <> 0 AND s.setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())) ORDER BY 1, 2, 3""",
+ "owners": """SELECT * FROM (
+   SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind, %s AS obj, pg_catalog.pg_get_userbyid(c.relowner)::text AS owner
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S') AND %s
+   UNION ALL SELECT 'ROUTINE', p.oid::regprocedure::text, pg_catalog.pg_get_userbyid(p.proowner)::text
+     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE %s
+   UNION ALL SELECT 'SCHEMA', pg_catalog.quote_ident(n.nspname), pg_catalog.pg_get_userbyid(n.nspowner)::text FROM pg_catalog.pg_namespace n WHERE %s) q
+  ORDER BY 1, 2""" % (_P_REL, _P_NS, _P_NS, _P_NS),
+ "grants": """SELECT * FROM (
+   SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind, %s AS obj, NULL::text AS col, %s
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault(CASE c.relkind WHEN 'S' THEN 's' ELSE 'r' END::"char", c.relowner))) x
+    WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S') AND %s
+   UNION ALL SELECT 'TABLE', %s, pg_catalog.quote_ident(a.attname), %s
+     FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE NOT a.attisdropped AND %s
+   UNION ALL SELECT 'ROUTINE', p.oid::regprocedure::text, NULL, %s
+     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) x WHERE %s
+   UNION ALL SELECT 'SCHEMA', pg_catalog.quote_ident(n.nspname), NULL, %s
+     FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) x WHERE %s
+   UNION ALL SELECT 'DATABASE', '', NULL, %s
+     FROM pg_catalog.pg_database d CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) x
+    WHERE d.datname = current_database()) q ORDER BY 1, 2, 3 NULLS FIRST, 4, 5, 6""" % (_P_REL, _P_X, _P_NS, _P_REL, _P_X, _P_NS, _P_X, _P_NS, _P_X, _P_NS, _P_X),
+ "defaults": """SELECT pg_catalog.pg_get_userbyid(d.defaclrole)::text AS role, pg_catalog.quote_ident(n.nspname) AS schema, d.defaclobjtype::text AS type, %s
+   FROM pg_catalog.pg_default_acl d LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace
+   LEFT JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) x ON true ORDER BY 1, 2 NULLS FIRST, 3, 4, 5, 6""" % _P_X,
+}
+
+
+def _permissions(query) -> dict:
+    """The permissions as data. `query` takes SQL and returns rows, as in _counts."""
+    safe = ", ".join("'%s'" % x for x in _SAFE_SETTINGS)
+    return {k: [json.loads(r[0]) for r in query("SELECT pg_catalog.row_to_json(q)::text FROM (%s) q" % sql.replace("@SAFE@", safe))]
+            for k, sql in _PERMISSION_SQL.items()}
+
+
+def _ident(s):
+    return '"' + s.replace('"', '""') + '"'
+
+
+def _lit(s):
+    if "\\" in s or "\0" in s:
+        raise ValueError("unexpected character in a name")
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _who(s):
+    return "PUBLIC" if s == "PUBLIC" else _ident(s)
+
+
+_TYPES = {"r": "TABLES", "S": "SEQUENCES", "f": "ROUTINES", "T": "TYPES", "n": "SCHEMAS"}
+_PROBE = {"TABLE": "to_regclass", "SEQUENCE": "to_regclass", "ROUTINE": "to_regprocedure", "SCHEMA": "to_regnamespace"}
+
+
+def _permissions_to_sql(f, source):
+    """One transaction that gives a restored database exactly the recorded logins, owners and permissions. New logins get NO password.
+    Recorded objects the restored database lacks are reported; objects it has that were not recorded are reported and closed to everybody."""
+    o = ["-- Generated from %s. Run as postgres on a RESTORED database, never on production." % source, "\\set ON_ERROR_STOP on", "\\o /dev/null", "BEGIN;",
+         "SET LOCAL search_path = pg_catalog, pg_temp;", "SET LOCAL client_min_messages = notice;", "CREATE TEMP TABLE p_known(kind text, obj text, PRIMARY KEY (kind, obj)) ON COMMIT DROP;",
+         "CREATE FUNCTION pg_temp.p(k text, o text, present boolean, stmts text[]) RETURNS void LANGUAGE plpgsql AS $p$ DECLARE s text; BEGIN INSERT INTO pg_temp.p_known VALUES (k, o); "
+         "IF NOT present THEN RAISE NOTICE 'not in this backup: % %', k, o; RETURN; END IF; FOREACH s IN ARRAY stmts LOOP EXECUTE s; END LOOP; END $p$;"]
+    names = [r["role"] for r in f["roles"]]
+    for r in f["roles"]:
+        n = r["role"]
+        flags = " ".join((a if r[k] else "NO" + a) for a, k in (("LOGIN", "login"), ("SUPERUSER", "superuser"), ("INHERIT", "inherit"), ("CREATEROLE", "createrole"), ("CREATEDB", "createdb"), ("REPLICATION", "replication"), ("BYPASSRLS", "bypassrls")))
+        o.append("DO $r$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN CREATE ROLE %s; RAISE NOTICE 'login created without a password: %%', %s; END IF; END $r$;" % (_lit(n), _ident(n), _lit(n)))
+        if n != "postgres":
+            o.append("ALTER ROLE %s %s CONNECTION LIMIT %d;" % (_ident(n), flags, r["connlimit"]))
+    o.append("DO $r$ DECLARE m record; BEGIN FOR m IN SELECT g.rolname g, u.rolname u FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles u ON u.oid = a.member WHERE u.rolname !~ '^pg_' LOOP EXECUTE format('REVOKE %I FROM %I', m.g, m.u); END LOOP; END $r$;")
+    for m in f["members"]:
+        o.append("GRANT %s TO %s WITH ADMIN %s, INHERIT %s, SET %s;" % (_ident(m["role"]), _ident(m["member"]), *(str(bool(m[k])).upper() for k in ("admin", "inherit", "set"))))
+    for s in f["settings"]:
+        if s["value"] is None:
+            o.append("DO $r$ BEGIN RAISE WARNING 'setting recorded without its value, set it by hand: %% %%', %s, %s; END $r$;" % (_lit(s["role"]), _lit(s["name"]))); continue
+        val = s["value"] if s["name"] == "search_path" else _lit(s["value"])
+        body = "ALTER ROLE %s %sSET %s TO %s" % (_ident(s["role"]), "IN DATABASE %I " if s["this_db"] else "", s["name"], val)
+        o.append("DO $r$ BEGIN EXECUTE format(%s, current_database()); END $r$;" % _lit(body) if s["this_db"] else body + ";")
+    everybody = ", ".join(["PUBLIC"] + [_ident(n) for n in names])
+    by = {}
+    for g in f["grants"]:
+        by.setdefault((g["kind"], g["obj"]), {}).setdefault((g["col"], g["grantee"], g["opt"]), []).append(g["priv"])
+    for w in f["owners"]:
+        k, obj = w["kind"], w["obj"]
+        own = "DO $o$ BEGIN IF (SELECT %s) <> %s THEN ALTER %s %s OWNER TO %s; END IF; END $o$" % (
+            {"TABLE": "pg_get_userbyid(relowner) FROM pg_class WHERE oid = to_regclass(%s)", "SEQUENCE": "pg_get_userbyid(relowner) FROM pg_class WHERE oid = to_regclass(%s)",
+             "ROUTINE": "pg_get_userbyid(proowner) FROM pg_proc WHERE oid = to_regprocedure(%s)", "SCHEMA": "pg_get_userbyid(nspowner) FROM pg_namespace WHERE oid = to_regnamespace(%s)"}[k] % _lit(obj), _lit(w["owner"]), k, obj, _ident(w["owner"]))
+        st = [own, "REVOKE ALL ON %s %s FROM %s" % (k, obj, everybody)]
+        for (col, grantee, opt), privs in sorted(by.get((k, obj), {}).items(), key=str):
+            p = ", ".join(x + (" (%s)" % col if col else "") for x in sorted(privs))
+            st.append("GRANT %s ON %s %s TO %s%s" % (p, k, obj, _who(grantee), " WITH GRANT OPTION" if opt else ""))
+        o.append("SELECT pg_temp.p(%s, %s, %s(%s) IS NOT NULL, ARRAY[%s]);" % (_lit(k), _lit(obj), _PROBE[k], _lit(obj), ", ".join(map(_lit, st))))
+    st = ["REVOKE ALL ON DATABASE %I FROM " + everybody] + ["GRANT %s ON DATABASE %%I TO %s%s" % (", ".join(sorted(p)), _who(g), " WITH GRANT OPTION" if opt else "") for (c, g, opt), p in sorted(by.get(("DATABASE", ""), {}).items(), key=str)]
+    o.append("DO $r$ DECLARE s text; BEGIN FOREACH s IN ARRAY ARRAY[%s] LOOP EXECUTE format(s, current_database()); END LOOP; END $r$;" % ", ".join(map(_lit, st)))
+    sch = lambda d: " IN SCHEMA " + d["schema"] if d["schema"] else ""
+    for role, sc, t in sorted({(d["role"], d["schema"], d["type"]) for d in f["defaults"]}, key=str):
+        head = "ALTER DEFAULT PRIVILEGES FOR ROLE %s%s " % (_ident(role), sch({"schema": sc}))
+        rows = [d for d in f["defaults"] if (d["role"], d["schema"], d["type"]) == (role, sc, t)]
+        st = [head + "REVOKE ALL ON %s FROM %s" % (_TYPES[t], everybody)]
+        for d in rows:
+            if d["priv"]:
+                st.append(head + "GRANT %s ON %s TO %s%s" % (d["priv"], _TYPES[t], _who(d["grantee"]), " WITH GRANT OPTION" if d["opt"] else ""))
+        o.append("DO $r$ BEGIN IF %s THEN %s; ELSE RAISE NOTICE 'default permissions skipped, no such schema'; END IF; END $r$;" % ("to_regnamespace(%s) IS NOT NULL" % _lit(sc) if sc else "true", "; ".join(st)))
+    o.append("""DO $u$ DECLARE x record; BEGIN FOR x IN SELECT 'TABLE' k, format('%%I.%%I', n.nspname, c.relname) o FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','p','f') AND %s
+ UNION ALL SELECT 'SEQUENCE', format('%%I.%%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND %s
+ UNION ALL SELECT 'ROUTINE', p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE %s
+ EXCEPT SELECT kind, obj FROM pg_temp.p_known LOOP EXECUTE format('REVOKE ALL ON %%s %%s FROM %s', x.k, x.o); RAISE WARNING 'not recorded, so closed to everybody except its owner: %% %%', x.k, x.o; END LOOP; END $u$;""" % (_P_NS, _P_NS, _P_NS, ", ".join(["PUBLIC"] + [_ident(n).replace("%", "%%") for n in names if n != "postgres"])))
+    o += ["COMMIT;", "\\o"]
+    return "\n".join(o) + "\n"
+
+
+def _permissions_diff(want, got):
+    """Differences between two captures as readable lines; an empty list means identical."""
+    out = []
+    for k in _PERMISSION_SQL:
+        a, b = ({tuple(sorted((x, str(y)) for x, y in r.items())) for r in s[k]} for s in (want, got))
+        for s, w in ((a - b, "missing"), (b - a, "extra")):
+            out += ["%s %s: %s" % (w, k, " ".join("%s=%s" % t for t in r)) for r in sorted(s)]
+    return out
+
+
+def _carried(facts: dict) -> dict:
+    """The part of a record that this dump can restore: without the excluded schemas and tables."""
+    schemas = set(EXCLUDE_SCHEMAS)
+    tables = {q if "." in q else f"public.{q}" for q in EXCLUDE_TABLES}
+
+    def kept(r):
+        return r.get("schema") not in schemas and r.get("obj", "").split(".")[0] not in schemas and r.get("obj") not in tables
+    return {k: [r for r in rows if kept(r)] for k, rows in facts.items()}
+
+
+# Security settings that exist in PostgreSQL but not in the record. Each row found is
+# named in the receipt, so that nobody takes "identical" to mean more than the
+# categories in _PERMISSION_SQL. Rebuilding them is work for a person.
+_NOT_RECORDED_SQL = """
+ SELECT 'login expires: ' || rolname FROM pg_catalog.pg_roles WHERE rolvaliduntil IS NOT NULL AND rolname !~ '^pg_'
+ UNION ALL SELECT 'setting for every login of a database: ' || pg_catalog.split_part(c, '=', 1) FROM pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c WHERE s.setrole = 0
+ UNION ALL SELECT 'member of a built-in role: ' || m.rolname || ' in ' || g.rolname FROM pg_catalog.pg_auth_members a JOIN pg_catalog.pg_roles g ON g.oid = a.roleid JOIN pg_catalog.pg_roles m ON m.oid = a.member WHERE g.rolname ~ '^pg_' AND m.rolname !~ '^pg_'
+ UNION ALL SELECT 'permissions on a type: ' || t.oid::regtype::text FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace WHERE t.typacl IS NOT NULL AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ UNION ALL SELECT 'permissions on a language: ' || lanname FROM pg_catalog.pg_language WHERE lanacl IS NOT NULL AND lanname NOT IN ('internal', 'c', 'sql', 'plpgsql')
+ UNION ALL SELECT 'foreign data wrapper: ' || fdwname FROM pg_catalog.pg_foreign_data_wrapper
+ UNION ALL SELECT 'foreign server: ' || srvname FROM pg_catalog.pg_foreign_server
+ UNION ALL SELECT 'large objects: ' || pg_catalog.count(*) FROM pg_catalog.pg_largeobject_metadata HAVING pg_catalog.count(*) > 0
+ UNION ALL SELECT 'permissions on a server parameter: ' || parname FROM pg_catalog.pg_parameter_acl
+ UNION ALL SELECT 'extra tablespace: ' || spcname FROM pg_catalog.pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')
+ UNION ALL SELECT 'security label on: ' || objtype FROM pg_catalog.pg_seclabels
+ UNION ALL SELECT 'changed permissions on a system object: ' || c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_init_privs i ON i.objoid = c.oid AND i.classoid = 'pg_catalog.pg_class'::regclass AND i.objsubid = 0
+   WHERE c.relnamespace = 'pg_catalog'::regnamespace AND c.relacl IS DISTINCT FROM i.initprivs
+ ORDER BY 1"""
+
+
+def _record_permissions(production) -> tuple:
+    """(facts, SQL that rebuilds them, None, settings outside the record) or (None, None, why not, None). It must not cost the
+    night's data: a failure is undone to a savepoint, so the snapshot and the dump go on."""
+    production("SAVEPOINT permissions; SELECT 1")
+    try:
+        # Function names are written with their schema only when it is not on the path.
+        production("SET LOCAL search_path = pg_catalog, pg_temp; SELECT 1")
+        facts = _permissions(production)
+        empty = [k for k in ("roles", "owners", "grants") if not facts[k]]
+        if empty:
+            raise ValueError("nothing was recorded for: " + ", ".join(empty))
+        result = facts, _permissions_to_sql(facts, "the production record in this backup"), None, [r[0] for r in production(_NOT_RECORDED_SQL)]
+    except Exception as exc:                                    # noqa: BLE001
+        result = None, None, f"not recorded: {type(exc).__name__}: {_redact(str(exc)).strip()[:300]}", None
+    # Released as well: a snapshot cannot be exported while a savepoint is open.
+    production("ROLLBACK TO SAVEPOINT permissions; RELEASE SAVEPOINT permissions; SELECT 1")
+    return result
+
+
+def _companions(dump: Path) -> list:
+    return [dump.with_suffix(x) for x in (".receipt.json", ".permissions.json", ".permissions.sql")]
+
+
 def _save_receipt(dump: Path, receipt: dict) -> None:
     path = dump.with_suffix(".receipt.json")
     path.write_text(json.dumps(receipt, indent=1), encoding="utf-8", newline="\n")
@@ -672,6 +884,7 @@ def main() -> int:
         want = _counts(production)
         print(f"  production before dump: {len(want)} tables, "
               f"{sum(v for v in want.values() if v):,} rows")
+        facts, rebuild, problem, outside = _record_permissions(production)
         snapshot = production("SELECT pg_export_snapshot()")[0][0]
         # Write under a name the retention glob cannot match, and rename only
         # after pg_dump reports success.
@@ -708,6 +921,17 @@ def main() -> int:
     print(f"  dumped   {size_mb:7.1f} MB in {dump_s:6.1f}s -> {dump.name}")
     receipt.update(dump=dump.name, dump_session=watch.seen, archive_bytes=dump.stat().st_size, archive_sha256=_sha256(dump))
     print(f"  the database saw the dump session as {watch.seen['login'] if watch.seen else 'NOT OBSERVED'}")
+    receipt["permissions"] = perms = {"rebuilt": None, "problem": problem, "not_recorded": outside}
+    if facts:
+        _, as_json, as_sql = _companions(dump)
+        as_json.write_text(json.dumps(facts, indent=0, sort_keys=True), encoding="utf-8", newline="\n")
+        as_sql.write_text(rebuild, encoding="utf-8", newline="\n")
+        perms.update(json_sha256=_sha256(as_json), sql_sha256=_sha256(as_sql), **{k: len(v) for k, v in facts.items()})
+        print(f"  permissions: {len(facts['roles'])} logins and roles, {len(facts['owners'])} owners, {len(facts['grants'])} permissions -> {as_json.name}")
+        for x in outside:
+            print(f"  not in the permission record: {x}")
+    else:
+        print(f"  PERMISSIONS {problem}")
 
     if "--dump-only" in sys.argv:
         print("  --dump-only: restore drill skipped (RTO NOT measured this run)")
@@ -791,6 +1015,23 @@ def main() -> int:
                 g = got.get(t)
                 shown = "ABSENT" if g is None else str(g)
                 print(f"  {t:24} {want[t]:11} {shown:>10}   <-- MISMATCH")
+
+        # The restored copy starts with no login and no permission of ours. Run the
+        # recorded SQL there and read everything back.
+        if facts:
+            try:
+                psql(rebuild)
+                left = _permissions_diff(_carried(facts), _carried(_permissions(
+                    lambda sql: psql("SET search_path = pg_catalog, pg_temp;\n" + sql))))
+                if left:
+                    problem = f"the record does not rebuild them, {len(left)} difference(s), first: {left[0]}"
+            except (SystemExit, Exception) as exc:              # noqa: BLE001
+                problem = f"the record failed on the restored copy: {_redact(str(exc)).strip()[-300:]}"
+            perms.update(rebuilt=problem is None, problem=problem)
+            if problem:
+                # SQL that failed its test must not look ready to use. The JSON stays: it is what was observed.
+                as_sql.unlink()
+            print("  permissions rebuilt on the restored copy and identical in every recorded category" if not problem else f"  PERMISSIONS: {problem}")
     finally:
         _run("rm", "-f", cname)
     receipt.update(tables_restored=landed, tables_compared=len(want), rows_compared=sum(want.values()), mismatched=sorted(bad),
@@ -800,7 +1041,8 @@ def main() -> int:
     old, empty = _prunable(BACKUP_DIR)
     for f in old + empty:
         f.unlink()
-        f.with_suffix(".receipt.json").unlink(missing_ok=True)
+        for c in _companions(f):
+            c.unlink(missing_ok=True)
     if old:
         print(f"\npruned {len(old)} dump(s) beyond the {KEEP} most recent")
     if empty:
@@ -819,18 +1061,25 @@ def main() -> int:
               f" -- see docs/runbook_restore.md")
     print(f"  RPO = time since this ran.  RTO = {restore_s:.0f}s + provisioning.")
 
-    _mirror(dump)
+    # The data is good. The monitor is the only channel somebody reads, so a security
+    # control that was undone, or permissions that could not be saved, are reported
+    # there as a failure.
+    wrong = []
     if reopened:
-        # The backup is good. The monitor is the only channel somebody reads, so
-        # a security control that was undone is reported there as a failure.
         print(f"\nSECURITY: crm_readonly can read {', '.join(reopened)} again. An older "
               f"sql/readonly_role.sql or a restore undid F02-A; run its owner tool with -Mode verify.")
-        receipt["monitor"] = {"reported": "fail", "http": _ping(False, "the backup is verified, but crm_readonly can read what "
-                                                                       "was withheld from it again (F02-A was undone)")}
+        wrong.append("crm_readonly can read what was withheld from it again (F02-A was undone)")
+    if problem:
+        print(f"\nPERMISSIONS NOT SAVED: {problem}\n  The data in this backup is good. For permissions use the record of an earlier backup.")
+        wrong.append("logins and permissions were not saved with it")
+    if wrong:
+        receipt["monitor"] = {"reported": "fail", "http": _ping(False, "the backup is verified, but " + "; ".join(wrong))}
         _save_receipt(dump, receipt)
+        _mirror(dump)
         return 2
     receipt["monitor"] = {"reported": "ok", "http": _ping(True, f"verified {len(want)} tables; restore {restore_s:.1f}s")}
     _save_receipt(dump, receipt)
+    _mirror(dump)
     return 0
 
 
@@ -854,7 +1103,7 @@ def _guarded() -> int:
     return code
 
 
-def _ping(ok: bool, detail: str = ""):
+def _ping(ok, detail: str = ""):
     """Tell a dead-man's-switch service this run finished, and how.
 
     The backup verifies itself thoroughly and then tells nobody. Every failure
@@ -867,19 +1116,21 @@ def _ping(ok: bool, detail: str = ""):
     absence of a report IS the alert. That is the property a status check cannot
     have: it can only tell you about runs that happened.
 
+    `ok` is True, False, or "log" for a note that neither satisfies nor raises an alarm.
+
     Never raises. A monitoring call that can break a backup is a bad trade.
     Returns the monitor's HTTP status, or None when it was not reached."""
     base = os.getenv("BACKUP_PING_URL", "").strip()
     if not base:
         return None
-    url = base.rstrip("/") + ("" if ok else "/fail")
+    url = base.rstrip("/") + {True: "", False: "/fail"}.get(ok, "/log")
     try:
         import urllib.request
         req = urllib.request.Request(
             url, data=detail.encode("utf-8")[:9000] if detail else None,
             headers={"User-Agent": "backup_railway"})
         with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"  pinged monitor ({'ok' if ok else 'FAIL'}): {resp.getcode()}")
+            print(f"  pinged monitor ({ {True: 'ok', False: 'FAIL'}.get(ok, 'note') }): {resp.getcode()}")
             return resp.getcode()
     except Exception as exc:                                    # noqa: BLE001
         print(f"  monitor ping failed (backup itself is unaffected): "
@@ -887,46 +1138,92 @@ def _ping(ok: bool, detail: str = ""):
         return None
 
 
+def _copy_checked(files: list, dest: Path) -> dict:
+    """Copy one backup's files so that the folder holds the whole set or none of it.
+
+    Each file is written under a temporary name, forced to the device and read back.
+    Only when every digest matches do they get their names, the receipt last: a dump
+    beside its receipt is a complete set."""
+    for stale in dest.glob("railway-*.copying"):
+        stale.unlink()
+    made = {}
+    try:
+        for f in files:
+            want, tmp = _sha256(f), dest / (f.name + ".copying")
+            shutil.copy2(f, tmp)
+            with open(tmp, "rb+") as fh:
+                os.fsync(fh.fileno())
+            if _sha256(tmp) != want or _sha256(f) != want:
+                raise OSError(f"the copy of {f.name} is not identical")
+            made[f] = want
+        for f in files:
+            os.replace(dest / (f.name + ".copying"), dest / f.name)
+    except BaseException:
+        for f in files:
+            (dest / (f.name + ".copying")).unlink(missing_ok=True)
+        raise
+    return {f.name: d for f, d in made.items()}
+
+
 def _mirror(dump_path: Path) -> None:
-    """Copy the verified dump to a second physical device.
+    """Copy the verified backup to a second physical device: dump, permissions and
+    the final receipt, so that the copy can prove itself when this computer is gone.
 
     Only VERIFIED dumps are mirrored — copying one that failed verification
     would propagate a bad backup and, worse, make the off-site copy look
     healthier than the primary.
 
-    A missing drive is reported but never fails the run. An external disk that
-    happens to be unplugged is a normal Tuesday; turning that into a backup
-    failure would train someone to ignore backup failures. The staleness is
-    what matters, so the age of the newest mirrored copy is always printed —
-    'the mirror is 9 days old' is the sentence that needs to reach a human.
-    """
+    The result is reported on its own, never as a failure of the local backup: an
+    external disk that happens to be unplugged is a normal Tuesday, and turning that
+    into a backup failure would train someone to ignore backup failures. It goes to
+    the log, to second_copy.json beside the backups, and to the monitor as a note
+    that changes no alarm. The staleness is what matters, so the age of the newest
+    complete copy is always printed."""
     target = os.getenv("BACKUP_MIRROR_DIR", "").strip()
     if not target:
         return
-    dest = Path(target)
+    dest, status = Path(target), {"dump": dump_path.name, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": {}}
+    receipt, as_json, as_sql = _companions(dump_path)
+    files = [f for f in (dump_path, as_json, as_sql, receipt) if f.exists()]
+    missing = [f.name for f in (dump_path, as_json, as_sql, receipt) if not f.exists()]
     try:
         if not dest.parent.exists():
+            status["state"] = "SKIPPED"
             print(f"\nMIRROR SKIPPED — {dest.parent} not available "
                   f"(external drive not connected?). The off-site copy is NOT "
                   f"up to date.")
-            return
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(dump_path, dest / dump_path.name)
-        # Mirror the retention policy too, or the second copy grows forever.
-        # The same rule applies: an empty file must never displace a backup.
-        old, empty = _prunable(dest)
-        for f in old + empty:
-            f.unlink()
-        copies = sorted(dest.glob("railway-*.dump"))
-        newest = max((f.stat().st_mtime for f in copies), default=0)
-        age_h = (time.time() - newest) / 3600 if newest else -1
-        print(f"\nmirrored to {dest}  ({len(copies)} dump(s) there, "
-              f"newest {age_h:.1f}h old)")
-        if old:
-            print(f"  pruned {len(old)} old mirror copy/copies")
+        else:
+            dest.mkdir(parents=True, exist_ok=True)
+            status["files"] = _copy_checked(files, dest)
+            status["state"] = "INCOMPLETE" if missing else "COMPLETE"
+            # Mirror the retention policy too, or the second copy grows forever.
+            # The same rule applies: an empty file must never displace a backup.
+            old, empty = _prunable(dest)
+            for f in old + empty:
+                f.unlink()
+                for c in _companions(f):
+                    c.unlink(missing_ok=True)
+            if old:
+                print(f"  pruned {len(old)} old mirror copy/copies")
+            print(f"\nmirrored to {dest}: {len(files)} files, every copy read back and identical"
+                  + (f"\nMIRROR INCOMPLETE — not there: {', '.join(missing)}" if missing else ""))
     except Exception as exc:                                    # noqa: BLE001
+        status["state"] = "FAILED"
+        status["reason"] = f"{type(exc).__name__}: {exc}"[:300]
         print(f"\nMIRROR FAILED — the off-site copy is NOT up to date: "
               f"{type(exc).__name__}: {exc}")
+    try:
+        whole = [d for d in dest.glob("railway-*.dump") if all(c.exists() for c in _companions(d))] if dest.exists() else []
+        newest = max((d.stat().st_mtime for d in whole), default=0)
+        status["newest_complete_copy_hours"] = round((time.time() - newest) / 3600, 1) if newest else None
+        status["missing"] = missing
+        print(f"  complete copies there: {len(whole)}" + (f", newest {status['newest_complete_copy_hours']}h old" if newest else ""))
+        tmp = BACKUP_DIR / "second_copy.json.tmp"
+        tmp.write_text(json.dumps(status, indent=1), encoding="utf-8", newline="\n")
+        os.replace(tmp, BACKUP_DIR / "second_copy.json")
+    except Exception as exc:                                    # noqa: BLE001
+        print(f"  the state of the second copy could not be recorded: {type(exc).__name__}")
+    _ping("log", f"second copy of {dump_path.name}: {status['state']}")
 
 
 if __name__ == "__main__":                                   # pragma: no cover

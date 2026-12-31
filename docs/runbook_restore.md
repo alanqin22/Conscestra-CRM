@@ -129,7 +129,7 @@ docker rm -f pgrestore
 
 ```powershell
 # 1. Preserve the current state first, and wait for "backup finished, exit 0" in backups\backup.log.
-#    The job keeps the 14 newest dumps: copy the one you are going to restore to another folder before you start it.
+#    The job removes the oldest dumps: copy the set you are going to restore to another folder before you start it.
 Start-ScheduledTask -TaskName 'CRM Railway Backup'
 
 # 2. Restore. --clean --if-exists drops each object before recreating it.
@@ -148,52 +148,37 @@ python -m scripts.verify_invariants
 python -m app.core.dsar --coverage
 ```
 
-### 4a. MANDATORY — re-grant before restarting the app
+### 4a. MANDATORY — rebuild the permissions before restarting the app
 
-**Rehearsed 2026-08-05. This is not a check, it is a required step.**
+A dump is taken with `--no-owner --no-acl`, so a restore always leaves the application's login without any
+permission, and the application is down at that point. Never answer that by pointing the application at `postgres`.
 
-An earlier version of this runbook said "if the grants are gone, re-apply
-`sql/app_role.sql`". The rehearsal showed there is no *if*. `--no-owner
---no-acl` strips privileges from the archive, and `--clean` drops the tables the
-existing grants were attached to. Measured, restoring over a populated database:
+**Do not run a blanket `GRANT ... ON ALL TABLES` or `ON ALL FUNCTIONS`.** Earlier versions of this section did. It
+ignores every restriction added since, and a rehearsal on 2026-12-31 showed that it reopens protected records.
 
-| | before restore | after restore |
-|---|---|---|
-| `crm_app` role exists | yes | yes (roles are cluster-level, they survive) |
-| `SELECT` on `accounts` | **true** | **false** |
-| `CREATE` on `public` | false | false |
+Once the F02-A backup is installed, each backup is a set of four files that belong together:
 
-So the role survives and every one of its privileges does not. **The application
-is down at this point, on every restore, without exception.** The dangerous part
-is not the outage — it is that the obvious fix under pressure is to point the
-app at `postgres` and move on, which silently deletes the entire privilege
-separation while appearing to resolve the incident.
+| File | What it is |
+|---|---|
+| `railway-<stamp>.dump` | the data |
+| `railway-<stamp>.permissions.json` | logins, owners and permissions of that moment, names only |
+| `railway-<stamp>.permissions.sql` | rebuilds them; the nightly restore check has run it and compared the result |
+| `railway-<stamp>.receipt.json` | digests of the other three, and what was verified |
 
-Run this **before** scaling the app back up (measured: 0.9s):
+Recover with the recovery kit (`recover_owner.ps1`, kept with the backups). It:
 
-```sql
-GRANT USAGE ON SCHEMA public TO crm_app;
-GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO crm_app;
-GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO crm_app;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO crm_app;
-REVOKE CREATE ON SCHEMA public FROM crm_app;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public
-    GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO crm_app;
-```
+1. checks the four files against the receipt;
+2. refuses production, a physical copy of production, and a server that holds anything else, because roles
+   belong to the whole server;
+3. restores, creates the secrets that no backup contains (section 4b), rebuilds the permissions and compares them;
+4. ends every old sign-in, reset link and code;
+5. **checks the security of the result, and keeps every application login closed until all rules hold.** A backup
+   restores the permissions of the day it was taken. If a protection was added later, it is missing, and the kit
+   says which one. Apply it with its approved tool as `postgres`, then run the kit with `-Mode check`.
 
-(This is `sql/app_role.sql` minus the role creation, which is unnecessary — the
-role is still there.) Then verify, and do not accept the privilege bits alone as
-proof — issue a real query as the role:
+New logins have no password. Set one for each at a hidden prompt, then start the application.
 
-```sql
-SELECT has_table_privilege('crm_app','public.accounts','SELECT');  -- true
-SELECT has_schema_privilege('crm_app','public','CREATE');          -- FALSE
-SET ROLE crm_app; SELECT count(*) FROM accounts; RESET ROLE;       -- must work
-```
-
-`ALTER DEFAULT PRIVILEGES` matters as much as the grants: without it, the next
-migration creates tables `crm_app` cannot read, and that failure appears days
-later with no connection to the restore.
+Sections 4b-1a and 4b-2 are the manual route for a dump without its permission files.
 
 ### 4b. MANDATORY — recreate `auth_secrets` and re-provision the OTP pepper
 
