@@ -335,6 +335,15 @@ def db_node(state: Dict[str, Any]) -> Dict[str, Any]:
     except WritePermissionError:
         raise
     except Exception as e:
+        # A rule of the database that refuses by name ("ck_rule: reason") gives
+        # the user the reason. Anything else stays a database error.
+        diag = getattr(e, "diag", None)
+        rule, reason = getattr(diag, "constraint_name", None), getattr(diag, "message_primary", None) or ""
+        if rule and reason.startswith(f"{rule}: "):
+            logger.warning(f"Orders change refused: {reason}")
+            return {**state, "db_rows": [{"result": {
+                "metadata": {"status": "error", "code": -45, "message": "Not changed: " + reason[len(rule) + 2:]}
+            }}]}
         logger.error(f"Orders database error: {e}", exc_info=True)
         return {**state, "db_rows": [{"result": {
             "metadata": {"status": "error", "code": -500, "message": f"Database error: {str(e)}"}
