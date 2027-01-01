@@ -2309,6 +2309,16 @@ _PENDING_SEALED_INVOICE_AMOUNTS = (
     "row. Move it to REQUIRED_MIGRATIONS in the SAME change that records its "
     "Railway application, and not before.")
 
+_PENDING_PROTECTED_ORDER_LINES = (
+    "PENDING DEPLOYMENT -- authored 2027-01-01 and applied only to throwaway "
+    "databases, one of them a restore of the 2027-01-01 production dump. The "
+    "lines of an order with an invoice, or in a final status, are no longer "
+    "added, changed or removed; an earlier change leaves a row in audit_log. "
+    "Runs after a3_invoice_economic_integrity.sql and "
+    "audit_log_immutability.sql. Changes no row. Move it to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
 _PENDING_F02A_BACKUP_SCOPE = (
     "PENDING DEPLOYMENT -- authored 2026-12-30 and rehearsed only on throwaway "
     "databases, one of them a restore of the 2026-12-30 production dump. In "
@@ -2512,6 +2522,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "cancellation_independent_proof.sql": (
         _PENDING_CANCELLATION_INDEPENDENT_PROOF),
     "sealed_invoice_amounts.sql": _PENDING_SEALED_INVOICE_AMOUNTS,
+    "protected_order_lines.sql": _PENDING_PROTECTED_ORDER_LINES,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,
