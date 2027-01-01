@@ -187,6 +187,45 @@ class ProposalCapReached(RuntimeError):
                          f"proposal(s) for the {approver or 'approver'}")
 
 
+def _requesting_person() -> Optional[str]:
+    """The signed-in person behind this request, or None for background work."""
+    from app.core.a2a import current_principal
+    p = current_principal()
+    return (p.id or "").strip().lower() or None if p and p.kind == "user" else None
+
+
+def _phone_code_installed(cur) -> bool:
+    """True when the database requires a code from the approver's phone."""
+    cur.execute("SELECT to_regprocedure("
+                "'public.fn_prove_approval(uuid, text, text, text)') IS NOT NULL")
+    return bool(cur.fetchone()[0])
+
+
+def phone_code_installed() -> bool:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            return _phone_code_installed(cur)
+    finally:
+        conn.close()
+
+
+def content_digest(approval_uuid: str) -> Optional[str]:
+    """What the approver is being shown, as the database identifies it. The code
+    is accepted for this content only. None while phone codes are not installed."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            if not _phone_code_installed(cur):
+                return None
+            cur.execute("SELECT fn_approval_content_digest(a) FROM action_approvals a "
+                        "WHERE approval_uuid = %s::uuid", (approval_uuid,))
+            r = cur.fetchone()
+            return r[0] if r else None
+    finally:
+        conn.close()
+
+
 def propose(action_type: str, proposed_by: str, params: Dict[str, Any],
             entity_type: Optional[str] = None, entity_id: Optional[str] = None,
             confidence: float = 0.0, severity: Optional[str] = None,
@@ -240,20 +279,25 @@ def propose(action_type: str, proposed_by: str, params: Dict[str, Any],
                     _record_cap_refusal(action_type, int(cap), pol, owner)
                     raise ProposalCapReached(action_type, int(cap),
                                              pol.get("approver_role"))
+            # The person who asked may not approve (sql/approval_phone_code.sql).
+            # Recorded here because every producer's proposed_by names an agent.
+            person = _requesting_person() if _phone_code_installed(cur) else None
             cur.execute(
                 """INSERT INTO action_approvals
                      (action_type, proposed_by, entity_type, entity_id, params,
                       confidence, severity, expires_at,
                       authority_role, accountable_owner_id, accountable_owner,
                       ownership_exception, decision_mode, policy_version,
-                      sla_hours, due_at)
+                      sla_hours, due_at""" + (", requested_by" if person else "") + """)
                    VALUES (%(at)s,%(by)s,%(et)s,%(eid)s,%(p)s::jsonb,%(cf)s,%(sev)s,
                            NULL,
                            %(role)s, %(oid)s::uuid, %(olabel)s, %(oexc)s,
                            %(mode)s, %(pver)s, %(sla)s,
-                           now() + make_interval(hours => %(sla)s))
+                           now() + make_interval(hours => %(sla)s)"""
+                + (", %(person)s" if person else "") + """)
                    RETURNING approval_uuid""",
                 {"at": action_type, "by": proposed_by, "et": entity_type,
+                 "person": person,
                  "eid": str(entity_id) if entity_id else None,
                  "p": json.dumps(params or {}), "cf": confidence, "sev": severity,
                  "role": owner["role"], "oid": owner["owner_id"],
@@ -1183,7 +1227,8 @@ def _deliver_approval_chat(chosen: Dict[str, Any], channel: str, approval_uuid: 
         _, blocks = transports.approval_blocks(
             approval_uuid, action_type, amount, summ_text,
             decision_token(approval_uuid, "approve"),
-            decision_token(approval_uuid, "reject"))
+            decision_token(approval_uuid, "reject"),
+            approve_on_page=phone_code_installed())
         res = transports._slack_post_blocks(handle, text, blocks)
     else:                                    # teams — connector-gated (drafted)
         res = {"sent": False, "reason": "teams connector not configured (drafted)"}
@@ -1598,6 +1643,15 @@ def pending(authority: Optional[str] = None) -> List[Dict[str, Any]]:
                                 _summary_rows(d.get("action_type"), d.get("params"))]
                 d["reversible"] = False          # see undo()
                 out.append(d)
+            # The digest goes back with the code, so the code approves what was shown.
+            if out and _phone_code_installed(cur):
+                cur.execute("SELECT approval_uuid::text, fn_approval_content_digest(a), requested_by "
+                            "FROM action_approvals a WHERE approval_uuid = ANY(%s::uuid[])",
+                            ([d["approval_uuid"] for d in out],))
+                extra = {r[0]: r[1:] for r in cur.fetchall()}
+                for d in out:
+                    d["content_digest"], d["requested_by"] = extra.get(d["approval_uuid"], (None, None))
+                    d["needs_code"] = True
             return out
     finally:
         conn.close()
@@ -1970,7 +2024,43 @@ _CLAIM_REFUSALS = {
         "this action is not executed from an approval: it is either switched off "
         "or made directly by the database owner. Nothing has changed; reject "
         "this request once the owner has dealt with it."),
+    "ck_approval_proof_required": (
+        "code_required",
+        "approving needs the six-digit code from your authenticator app. Nothing "
+        "has changed; enter the code in the governance queue or on the page your "
+        "email link opens."),
 }
+
+# What fn_prove_approval answers when it does not accept a code.
+_CODE_REFUSALS = {
+    "wrong_code": "that code is not right. Enter the one your authenticator app shows now.",
+    "used_code": "that code has already been used. Wait for your app to show the next one.",
+    "locked": "five wrong codes in a row. Approving is locked for you for 15 minutes.",
+    "disabled": "too many wrong codes in a row. The database owner must set up your "
+                "authenticator app again.",
+    "not_enrolled": "your authenticator app is not set up. Ask the database owner to set it "
+                    "up with you.",
+    "same_person": "you requested or released this action, so someone else must approve it.",
+    "changed": "this request has changed since you opened it. Load it again and check it.",
+    "not_pending": "this request is no longer waiting for a decision.",
+    "needs_release": _CLAIM_REFUSALS["ck_b3b_owner_release_required"][1],
+    "blocked": _CLAIM_REFUSALS["ck_b3b_action_is_owner_run"][1],
+}
+
+
+def _prove(approval_uuid: str, email: str, digest: Optional[str], code: str) -> str:
+    """Ask the database to check the code. It commits before the claim, so a wrong
+    code is counted even though the approval does not happen."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT fn_prove_approval(%s::uuid, %s, %s, %s)",
+                        (approval_uuid, email, digest, code))
+            status = cur.fetchone()[0]
+        conn.commit()
+        return status
+    finally:
+        conn.close()
 
 
 def _claim_refusal(exc: Exception) -> Optional[Tuple[str, str]]:
@@ -2194,7 +2284,10 @@ def _decision_event(approval_uuid: str, ap: Dict[str, Any], decision: str,
 
 async def approve(approval_uuid: str, decided_by: str = "human",
                   reason: Optional[str] = None, via: str = "api",
-                  actor: Optional[str] = None) -> Dict[str, Any]:
+                  actor: Optional[str] = None, code: Optional[str] = None,
+                  digest: Optional[str] = None) -> Dict[str, Any]:
+    """`code` is the approver's authenticator code and `digest` the content they were
+    shown (content_digest). The database refuses the claim without a code it accepted."""
     ap = _row(approval_uuid)
     if not ap:
         return {"ok": False, "error": "not found"}
@@ -2216,11 +2309,19 @@ async def approve(approval_uuid: str, decided_by: str = "human",
         return {"ok": False, "refused": code, "error": text,
                 "status": ap["status"], "approval_uuid": approval_uuid}
     from app.core import identity_exception
-    if mode == gp.EXECUTIVE and identity_exception.lapsed():
+    phone_code = phone_code_installed()
+    if mode == gp.EXECUTIVE and not phone_code and identity_exception.lapsed():
         return {"ok": False, "refused": "identity_exception_ended",
                 "error": f"the exception that allowed an executive to decide this ended on "
                          f"{identity_exception.ENDS}; it needs a new signed decision or an owner release",
                 "status": ap["status"], "approval_uuid": approval_uuid}
+    if phone_code and (code or "").strip():
+        proved = _prove(approval_uuid, decided_by, digest, code)
+        if proved != "ok":
+            logger.warning(f"[governance] approve {approval_uuid[:8]} "
+                           f"({ap['action_type']}) code not accepted: {proved}")
+            return {"ok": False, "refused": proved, "error": _CODE_REFUSALS[proved],
+                    "status": ap["status"], "approval_uuid": approval_uuid}
     token = str(_uuid_mod.uuid4())
     try:
         claimed = _claim_execution(approval_uuid, decided_by, reason, token, via,
@@ -3496,6 +3597,10 @@ class _Decision(BaseModel):
     # which is the whole point of binding identity.
     decided_by: Optional[str] = None
     reason: Optional[str] = None
+    # Approving only: the authenticator code, and the content_digest that came with
+    # the queue entry the approver was looking at.
+    code: Optional[str] = None
+    content_digest: Optional[str] = None
 
 
 def _bound_authority(request: Request) -> Dict[str, Any]:
@@ -3532,7 +3637,8 @@ async def governance_approve(request: Request, approval_uuid: str,
                              body: _Decision = _Decision()):
     ex = _bound_authority(request)
     res = await approve(approval_uuid, ex["email"], body.reason,
-                        via="session", actor=ex["email"])
+                        via="session", actor=ex["email"],
+                        code=body.code, digest=body.content_digest)
     if res.get("refused") == "authority":
         raise HTTPException(status_code=403, detail=res.get("error"))
     return res
@@ -3659,6 +3765,20 @@ async def governance_decide_confirm(g: str = "", a: str = "", e: str = "",
     colour = "#1e7c45" if a == "approve" else "#a33a3a"
     amount = float(ap.get("amount") or 0)
     amt = f" &middot; ${amount:,.0f}" if amount else ""
+    # Read with the row shown below. A change between the two reads is refused by the
+    # database, because the digest then no longer describes the request.
+    digest = content_digest(g) if a == "approve" else None
+    if digest and _row(g) != ap:
+        return HTMLResponse(_DECIDE_PAGE.format(
+            title="Please open the link again",
+            body="This request changed while the page was loading."), status_code=409)
+    code_field = (
+        f'<input type="hidden" name="d" value="{_esc(digest)}">'
+        f'<label style="display:block;margin-bottom:12px;">Code from your '
+        f'authenticator app<br><input name="code" required inputmode="numeric" '
+        f'autocomplete="one-time-code" pattern="[0-9 ]{{6,7}}" maxlength="7" '
+        f'style="font-size:20px;letter-spacing:3px;width:130px;margin-top:5px;">'
+        f'</label>') if digest else ""
     body = (
         f'<b>{_esc(ap["action_type"])}</b>{amt}<br>'
         f'<span style="color:#5b6478;font-size:13px;">Deciding as '
@@ -3670,6 +3790,7 @@ async def governance_decide_confirm(g: str = "", a: str = "", e: str = "",
         f'<input type="hidden" name="a" value="{_esc(a)}">'
         f'<input type="hidden" name="e" value="{_esc(e)}">'
         f'<input type="hidden" name="t" value="{_esc(t)}">'
+        f'{code_field}'
         f'<button type="submit" style="background:{colour};color:#fff;border:0;'
         f'border-radius:5px;padding:11px 22px;font-size:15px;cursor:pointer;">'
         f'{verb} this action</button></form>'
@@ -3713,7 +3834,8 @@ async def governance_decide_submit(request: Request):
     # person, and principal_for_decider therefore returns kind='user' honestly.
     if a == "approve":
         res = await approve(g, decided_by=ex["email"], via="email-link",
-                            actor=ex["email"])
+                            actor=ex["email"], code=str(form.get("code") or ""),
+                            digest=str(form.get("d") or ""))
         ok = res.get("ok")
         if res.get("refused"):
             # Nothing was approved, so the page must not say that it was.

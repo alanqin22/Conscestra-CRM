@@ -105,6 +105,38 @@ def failures(cur) -> list:
         hit = _WRITES.search(re.sub(r"--[^\n]*", "", src))
         if hit:
             out.append("SECURITY DEFINER %s, which %s can execute, writes %s" % (sig, APP_ROLE, hit.group(1)))
+    return out + phone_code_failures(cur)
+
+
+# sql/approval_phone_code.sql. Checked once any part of it is present, so a part
+# that disappears later is reported.
+PHONE_TABLES = ["approval_authenticators", "approval_proofs"]
+PHONE_GUARDS = [("action_approvals", "trg_zzz_approval_needs_proof"), ("approval_releases", "trg_release_names_executive"),
+                ("approval_authenticators", "trg_written_as_table_owner"), ("approval_proofs", "trg_written_as_table_owner")]
+PHONE_PRIVATE = ["fn_totp", "fn_approver_code_check", "fn_approval_obstacle", "fn_enrol_approver", "fn_confirm_approver", "fn_remove_approver"]
+
+
+def phone_code_failures(cur) -> list:
+    cur.execute("SELECT EXISTS (SELECT 1 FROM unnest(%s::text[]) t WHERE to_regclass('public.' || t) IS NOT NULL) "
+                "OR to_regprocedure('public.fn_prove_approval(uuid, text, text, text)') IS NOT NULL", (PHONE_TABLES,))
+    if not cur.fetchone()[0]:
+        return []
+    out = []
+    cur.execute("SELECT t FROM unnest(%s::text[]) t WHERE to_regclass('public.' || t) IS NULL", (PHONE_TABLES + ["auth_secrets"],))
+    out += ["table absent: %s" % r[0] for r in cur.fetchall()]
+    for table, name in PHONE_GUARDS:
+        cur.execute("SELECT tgenabled::text FROM pg_trigger WHERE tgrelid = to_regclass('public.' || %s) AND tgname = %s", (table, name))
+        r = cur.fetchone()
+        if r is None or r[0] not in ("O", "A"):
+            out.append("%s on %s is %s" % (name, table, "missing" if r is None else "disabled"))
+    cur.execute("""SELECT r.rolname, p, c.relname FROM pg_roles r, pg_class c, unnest(ARRAY['INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','SELECT']) p
+                    WHERE r.rolname IN ('crm_app', 'crm_readonly', 'crm_backup') AND c.oid = ANY (SELECT to_regclass('public.' || x) FROM unnest(%s::text[]) x)
+                      AND has_table_privilege(r.oid, c.oid, p) AND NOT (p = 'SELECT' AND c.relname <> 'auth_secrets') ORDER BY 1, 3, 2""",
+                (PHONE_TABLES + ["auth_secrets"],))
+    out += ["%s holds %s on %s" % r for r in cur.fetchall()]
+    cur.execute("""SELECT f, (SELECT bool_or(has_function_privilege(%s, p.oid, 'EXECUTE')) FROM pg_proc p
+                               WHERE p.proname = f AND p.pronamespace = 'public'::regnamespace) FROM unnest(%s::text[]) f""", (APP_ROLE, PHONE_PRIVATE))
+    out += ["function %s is absent" % f if can is None else "%s can execute %s" % (APP_ROLE, f) for f, can in cur.fetchall() if can is not False]
     return out
 
 

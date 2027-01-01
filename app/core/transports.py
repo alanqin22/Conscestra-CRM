@@ -379,12 +379,16 @@ def _slack_respond(response_url: str, text: str,
 
 
 def approval_blocks(approval_uuid: str, action_type: str, amount: float,
-                    summary: str, approve_token: str, reject_token: str
+                    summary: str, approve_token: str, reject_token: str,
+                    approve_on_page: bool = False
                     ) -> Tuple[str, List[Dict[str, Any]]]:
     """Build the (fallback text, Block Kit blocks) for an in-thread approval. The
     button `value` carries the HMAC-signed (approval, action) token so the
     interactivity endpoint verifies the decision is untampered — the same token
-    the one-click email links use. Returns (text, blocks)."""
+    the one-click email links use. Returns (text, blocks).
+
+    `approve_on_page`: approving needs the authenticator code, which is never typed
+    into a chat, so the button opens the governance queue instead of deciding."""
     amt = f" (${amount:,.0f})" if amount else ""
     text = f"🛡️ Approval needed: {action_type}{amt}"
     ctx = (summary or "").strip()
@@ -395,10 +399,17 @@ def approval_blocks(approval_uuid: str, action_type: str, amount: float,
     if ctx:
         blocks.append({"type": "section",
                        "text": {"type": "mrkdwn", "text": ctx[:2900]}})
+    approve: Dict[str, Any] = {
+        "type": "button", "style": "primary", "action_id": "gov_approve",
+        "text": {"type": "plain_text", "text": "Approve"},
+        "value": f"approve:{approval_uuid}:{approve_token}"}
+    if approve_on_page:
+        from app.core.order_status import _public_site
+        approve = {"type": "button", "style": "primary", "action_id": "gov_open",
+                   "text": {"type": "plain_text", "text": "Open to approve"},
+                   "url": f"{_public_site()}/governance-mgmt.html"}
     blocks.append({"type": "actions", "block_id": f"gov:{approval_uuid}", "elements": [
-        {"type": "button", "style": "primary", "action_id": "gov_approve",
-         "text": {"type": "plain_text", "text": "Approve"},
-         "value": f"approve:{approval_uuid}:{approve_token}"},
+        approve,
         {"type": "button", "style": "danger", "action_id": "gov_reject",
          "text": {"type": "plain_text", "text": "Reject"},
          "value": f"reject:{approval_uuid}:{reject_token}"},

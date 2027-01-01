@@ -260,6 +260,16 @@ SELECT count(*) FROM auth_secrets WHERE secret_key = 'otp_pepper';          -- 1
 BEGIN; SELECT fn_otp_issue(...); ROLLBACK;   -- must return status 'ok'
 ```
 
+### 4c. Approvers enrol their phones again
+
+Only when `approval_phone_code.sql` was in force. The secrets of the authenticator
+apps are in `auth_secrets`, so no backup contains them. Until this is done every
+approval is refused with "your authenticator app is not set up". Rejecting works.
+
+For each approver, with that person present, as the database owner: run
+`fn_enrol_approver`, add the new key to the person's app, and finish with
+`fn_confirm_approver` and the code the app shows.
+
 ### 4b-1. Recreate the backup login (once F02-A is applied to production)
 
 The dump carries no roles, so a new cluster has no `crm_backup`, and a restore gives `crm_readonly` whatever

@@ -4,6 +4,9 @@ Until Stage 2 the application cannot prove that an approval came from the execut
 types in mode 'executive' until ENDS. The CEO and the CFO are reminded before that date. From the day after it, an executive's decision on those
 types is refused, so the exception cannot continue unnoticed.
 
+Once the database requires a code from the approver's phone (sql/approval_phone_code.sql) the exception is over: that proof replaces it, the
+end date no longer refuses anything, and the reminders stop.
+
 Continuing needs a new signed decision: a release that changes ENDS, or the database owner moving the types to owner release. A customer's own
 cancellation does not depend on this exception, because the customer's verified code proves it, and it keeps working.
 
@@ -60,7 +63,8 @@ def remind(on: Optional[date] = None) -> Dict[str, Any]:
     from app.core.database import get_connection
     on = on or today()
     step = milestone(on)
-    if step is None:
+    from app.core.governance import phone_code_installed
+    if step is None or phone_code_installed():
         return {"due": None, "sent": []}
     title, body = _text(on)
     sent = []

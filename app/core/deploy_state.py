@@ -2319,6 +2319,18 @@ _PENDING_PROTECTED_ORDER_LINES = (
     "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
     "application, and not before.")
 
+_PENDING_APPROVAL_PHONE_CODE = (
+    "PENDING DEPLOYMENT -- authored 2027-01-01 and applied only to throwaway "
+    "databases. A person's approval needs a six-digit code from their "
+    "authenticator app, checked by the database, and whoever requested or "
+    "released an action cannot approve it. Runs after "
+    "b3b_approval_integrity_boundary.sql, which is itself pending, and "
+    "auth_otp_trust_boundary.sql. Changes no row, but from that moment no "
+    "approval by a person succeeds until that person is enrolled: enrol first "
+    "with fn_enrol_approver, in the same session. Move it to "
+    "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
 _PENDING_F02A_BACKUP_SCOPE = (
     "PENDING DEPLOYMENT -- authored 2026-12-30 and rehearsed only on throwaway "
     "databases, one of them a restore of the 2026-12-30 production dump. In "
@@ -2523,6 +2535,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
         _PENDING_CANCELLATION_INDEPENDENT_PROOF),
     "sealed_invoice_amounts.sql": _PENDING_SEALED_INVOICE_AMOUNTS,
     "protected_order_lines.sql": _PENDING_PROTECTED_ORDER_LINES,
+    "approval_phone_code.sql": _PENDING_APPROVAL_PHONE_CODE,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,
