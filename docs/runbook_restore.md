@@ -267,19 +267,15 @@ apps are in `auth_secrets`, so no backup contains them. After a restore no phone
 works, the state is `suspended` and every approval by a person is refused.
 Rejecting works.
 
-1. Finish 4b-1 and 4b-1a first. Then, as the database owner, clear what the
-   backup brought back about the old phones, one call for each executive in
-   `approval_authenticators`:
-   `SELECT public.fn_remove_approver('<executive_id>', '<who>', 'restore of <date>');`
+1. Finish 4b-1 and 4b-1a first.
 2. The CEO and a second executive come together, each with their own phone. One
-   person cannot do this alone: the database refuses it. Use the setup window; it
-   sets up both phones and asks each of them for a fresh code. Write down how the
-   second person was identified.
-3. Set up the remaining executives. Each needs the code of an executive whose
-   phone works already.
-4. The stopped phones of step 1 wait for a review. An executive other than the
-   person concerned reviews them in the same window.
-5. Repeat the acceptance (`-Mode accept`). Approvals open again when
+   person cannot do this alone: the database refuses it. Use the setup window
+   (`-Mode setup`, "Set up the first two phones"). It asks how the second person
+   was identified, sets up both phones and asks each of them for a fresh code.
+3. Set up the remaining executives in the same window. Each needs the code of an
+   executive whose phone works already.
+4. Repeat the acceptance (`-Mode accept`). The acceptance in the backup belongs to
+   the old database and does not count. Approvals open again when
    `SELECT public.fn_phone_code_status();` says `active`.
 
 A release or a delegation given before the restore does not count any more: it

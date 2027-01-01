@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-05bdc5bca68fc46dcfe6d4c4fd61860039ef38b2
+62a88ce3fac1dbe1b1d5a63ab8893f8c63327333
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1105,7 +1105,7 @@
 #
 # NO SQL RUNS because of this pin advance.
 
-# 05bdc5b -- approval_phone_code.sql asks for two executives for every phone, judges
+# 05bdc5b and 62a88ce -- approval_phone_code.sql asks for two executives for every phone, judges
 # the proof again when the approval starts, and has a state that suspends
 # approvals when a part is missing. The file is still pending.
 #
