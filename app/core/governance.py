@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import secrets
+import unicodedata
 import time
 import uuid as _uuid_mod
 from datetime import datetime, timezone
@@ -194,36 +195,30 @@ def _requesting_person() -> Optional[str]:
     return (p.id or "").strip().lower() or None if p and p.kind == "user" else None
 
 
-def _phone_code_installed(cur) -> bool:
-    """True when the database requires a code from the approver's phone."""
-    cur.execute("SELECT to_regprocedure("
-                "'public.fn_prove_approval(uuid, text, text, text)') IS NOT NULL")
-    return bool(cur.fetchone()[0])
+def _visible(text: str) -> str:
+    """Characters that are invisible or change the reading direction, written out."""
+    return "".join(c if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf", "Co", "Cs", "Zl", "Zp")
+                   else f"<U+{ord(c):04X}>" for c in text)
 
 
-def phone_code_installed() -> bool:
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            return _phone_code_installed(cur)
-    finally:
-        conn.close()
+def _full_content(ap: Dict[str, Any]) -> str:
+    """Everything fn_approval_content_digest covers, nothing shortened. The summary
+    beside it is for reading; this is what the code approves."""
+    about = " ".join(str(x) for x in (ap.get("entity_type"), ap.get("entity_id")) if x)
+    out = [f"Action: {ap['action_type']}", f"Request: {ap['approval_uuid']}",
+           f"About: {about or 'nothing named'}", f"Amount: {ap.get('amount_text') or 'none'}", "Details:",
+           json.dumps(ap.get("params"), indent=2, ensure_ascii=False, sort_keys=True, default=str)]
+    if ap.get("proposition") is not None or ap.get("proposition_hash"):
+        out += ["Financial facts:", json.dumps(ap.get("proposition"), indent=2, ensure_ascii=False,
+                                                sort_keys=True, default=str),
+                f"Check value: {ap.get('proposition_hash')}"]
+    return _visible("\n".join(out))
 
 
-def content_digest(approval_uuid: str) -> Optional[str]:
-    """What the approver is being shown, as the database identifies it. The code
-    is accepted for this content only. None while phone codes are not installed."""
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            if not _phone_code_installed(cur):
-                return None
-            cur.execute("SELECT fn_approval_content_digest(a) FROM action_approvals a "
-                        "WHERE approval_uuid = %s::uuid", (approval_uuid,))
-            r = cur.fetchone()
-            return r[0] if r else None
-    finally:
-        conn.close()
+# Selected together with the row that is shown, in one statement, so the digest and
+# what the approver reads belong to the same version of the request.
+_SHOWN = (", fn_approval_content_digest(a) AS content_digest, requested_by, "
+          "amount::text AS amount_text")
 
 
 def propose(action_type: str, proposed_by: str, params: Dict[str, Any],
@@ -253,7 +248,7 @@ def propose(action_type: str, proposed_by: str, params: Dict[str, Any],
     may consume, versioned in the same row that names them. The refusal is
     counted and alerted, never silent.
     """
-    from app.core import governance_policy as gp
+    from app.core import approver_phones, governance_policy as gp
     pol = gp.policy_for(action_type)
     owner = gp.resolve_accountable_owner(pol.get("approver_role"))   # raises when nobody eligible
     sla_hours = int(pol.get("sla_hours") or gp.DEFAULT_SLA_HOURS)
@@ -281,7 +276,8 @@ def propose(action_type: str, proposed_by: str, params: Dict[str, Any],
                                              pol.get("approver_role"))
             # The person who asked may not approve (sql/approval_phone_code.sql).
             # Recorded here because every producer's proposed_by names an agent.
-            person = _requesting_person() if _phone_code_installed(cur) else None
+            person = (_requesting_person() if approver_phones.status(cur)["state"] in approver_phones.ASKS
+                      else None)
             cur.execute(
                 """INSERT INTO action_approvals
                      (action_type, proposed_by, entity_type, entity_id, params,
@@ -1189,6 +1185,7 @@ def _deliver_approval_chat(chosen: Dict[str, Any], channel: str, approval_uuid: 
     comms bridge. Best-effort: falls back to the in-app notification (already
     created) when the executive has no linked handle or the channel isn't
     configured, so an approval is never lost."""
+    from app.core import approver_phones
     emp = chosen.get("employee_uuid")
     handle = None
     if emp:
@@ -1228,7 +1225,7 @@ def _deliver_approval_chat(chosen: Dict[str, Any], channel: str, approval_uuid: 
             approval_uuid, action_type, amount, summ_text,
             decision_token(approval_uuid, "approve"),
             decision_token(approval_uuid, "reject"),
-            approve_on_page=phone_code_installed())
+            approve_on_page=approver_phones.current()["state"] != "absent")
         res = transports._slack_post_blocks(handle, text, blocks)
     else:                                    # teams — connector-gated (drafted)
         res = {"sent": False, "reason": "teams connector not configured (drafted)"}
@@ -1544,7 +1541,8 @@ def renotify_pending(to: Optional[str] = None, limit: int = 20,
             "recipient_override": to}
 
 
-def _row(approval_uuid: str) -> Optional[Dict[str, Any]]:
+def _row(approval_uuid: str, shown: bool = False) -> Optional[Dict[str, Any]]:
+    """`shown` adds the content digest, read in the same statement."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -1571,8 +1569,8 @@ def _row(approval_uuid: str) -> Optional[Dict[str, Any]]:
                           -- and the approval summary fell back to caller params.
                           -- The unit tests could not see it because they build
                           -- row dicts directly and never come through here.
-                          proposition, proposition_hash
-                   FROM action_approvals WHERE approval_uuid=%s::uuid""",
+                          proposition, proposition_hash""" + (_SHOWN if shown else "") + """
+                   FROM action_approvals a WHERE approval_uuid=%s::uuid""",
                 (approval_uuid,))
             r = cur.fetchone()
             if not r:
@@ -1597,9 +1595,12 @@ def pending(authority: Optional[str] = None) -> List[Dict[str, Any]]:
     and escalated, and it must be the most visible thing in the queue rather
     than the one thing hidden from it. `authority` narrows to one role's
     desk; the CEO additionally sees everything escalated to them."""
+    from app.core import approver_phones
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            phones = approver_phones.status(cur)
+            shown = phones["state"] in approver_phones.ASKS
             try:
                 cur.execute(
                     """SELECT approval_uuid, action_type, proposed_by, entity_type,
@@ -1608,8 +1609,9 @@ def pending(authority: Optional[str] = None) -> List[Dict[str, Any]]:
                               authority_role, accountable_owner, ownership_exception,
                               decision_mode, policy_version, sla_hours, due_at,
                               breached_at, escalated_at, escalation_status,
-                              EXTRACT(EPOCH FROM (due_at - now()))/3600.0 AS hours_left
-                       FROM action_approvals
+                              EXTRACT(EPOCH FROM (due_at - now()))/3600.0 AS hours_left"""
+                    + (_SHOWN + ", proposition, proposition_hash" if shown else "") + """
+                       FROM action_approvals a
                        WHERE status='pending'
                          AND (%(auth)s IS NULL OR authority_role=%(auth)s
                               OR (%(auth)s='CEO' AND escalation_status='escalated'))
@@ -1640,18 +1642,14 @@ def pending(authority: Optional[str] = None) -> List[Dict[str, Any]]:
                         d[k] = d[k].isoformat() if d[k] else None
                 # 'What you are approving' — same rows the email/notification use.
                 d["summary"] = [{"label": k, "value": v} for k, v in
-                                _summary_rows(d.get("action_type"), d.get("params"))]
+                                _summary_rows(d.get("action_type"), d.get("params"), d.get("proposition"))]
+                if phones["state"] != "absent":
+                    d["needs_code"] = True
+                    d["suspended"] = phones["state"] == "suspended"
+                if d.get("content_digest"):
+                    d["content"] = _full_content(d)
                 d["reversible"] = False          # see undo()
                 out.append(d)
-            # The digest goes back with the code, so the code approves what was shown.
-            if out and _phone_code_installed(cur):
-                cur.execute("SELECT approval_uuid::text, fn_approval_content_digest(a), requested_by "
-                            "FROM action_approvals a WHERE approval_uuid = ANY(%s::uuid[])",
-                            ([d["approval_uuid"] for d in out],))
-                extra = {r[0]: r[1:] for r in cur.fetchall()}
-                for d in out:
-                    d["content_digest"], d["requested_by"] = extra.get(d["approval_uuid"], (None, None))
-                    d["needs_code"] = True
             return out
     finally:
         conn.close()
@@ -2045,6 +2043,11 @@ _CODE_REFUSALS = {
     "not_pending": "this request is no longer waiting for a decision.",
     "needs_release": _CLAIM_REFUSALS["ck_b3b_owner_release_required"][1],
     "blocked": _CLAIM_REFUSALS["ck_b3b_action_is_owner_run"][1],
+    "not_your_decision": "this request is not yours to decide, or may not be handed over.",
+    "delegate_cannot_approve": "that executive cannot approve it: they have no working phone, or "
+                               "they requested it.",
+    "suspended": "approving is suspended, because the protection of approvals is incomplete. The "
+                 "database owner has been told. Rejecting still works.",
 }
 
 
@@ -2059,6 +2062,20 @@ def _prove(approval_uuid: str, email: str, digest: Optional[str], code: str) -> 
             status = cur.fetchone()[0]
         conn.commit()
         return status
+    finally:
+        conn.close()
+
+
+def _delegate_with_code(approval_uuid: str, email: str, to_role: str, digest: Optional[str],
+                        reason: str, code: Optional[str]) -> str:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT fn_delegate_approval(%s::uuid, %s, %s, %s, %s, %s)",
+                        (approval_uuid, email, to_role, digest, reason, code))
+            said = cur.fetchone()[0]
+        conn.commit()
+        return said
     finally:
         conn.close()
 
@@ -2287,7 +2304,7 @@ async def approve(approval_uuid: str, decided_by: str = "human",
                   actor: Optional[str] = None, code: Optional[str] = None,
                   digest: Optional[str] = None) -> Dict[str, Any]:
     """`code` is the approver's authenticator code and `digest` the content they were
-    shown (content_digest). The database refuses the claim without a code it accepted."""
+    shown, as it came with the request. The database refuses the claim without a code it accepted."""
     ap = _row(approval_uuid)
     if not ap:
         return {"ok": False, "error": "not found"}
@@ -2308,14 +2325,18 @@ async def approve(approval_uuid: str, decided_by: str = "human",
                                      else "ck_b3b_owner_release_required"]
         return {"ok": False, "refused": code, "error": text,
                 "status": ap["status"], "approval_uuid": approval_uuid}
-    from app.core import identity_exception
-    phone_code = phone_code_installed()
-    if mode == gp.EXECUTIVE and not phone_code and identity_exception.lapsed():
+    from app.core import approver_phones, identity_exception
+    phones = approver_phones.current()["state"]
+    if phones == "suspended":
+        return {"ok": False, "refused": "suspended", "error": _CODE_REFUSALS["suspended"],
+                "status": ap["status"], "approval_uuid": approval_uuid}
+    # Codes alone do not end the exception; the CEO's acceptance does.
+    if mode == gp.EXECUTIVE and phones != "active" and identity_exception.lapsed():
         return {"ok": False, "refused": "identity_exception_ended",
                 "error": f"the exception that allowed an executive to decide this ended on "
                          f"{identity_exception.ENDS}; it needs a new signed decision or an owner release",
                 "status": ap["status"], "approval_uuid": approval_uuid}
-    if phone_code and (code or "").strip():
+    if phones in approver_phones.ASKS and (code or "").strip():
         proved = _prove(approval_uuid, decided_by, digest, code)
         if proved != "ok":
             logger.warning(f"[governance] approve {approval_uuid[:8]} "
@@ -2447,11 +2468,15 @@ def reject(approval_uuid: str, decided_by: str = "human",
 
 
 def delegate(approval_uuid: str, to_role: str, decided_by: str,
-             reason: str) -> Dict[str, Any]:
+             reason: str, code: Optional[str] = None,
+             digest: Optional[str] = None) -> Dict[str, Any]:
     """Move a pending proposal to another authority's desk. Only when the
     action's policy allows delegation, and only by the current authority or
-    the CEO. The SLA clock does NOT restart — delegation is not a decision."""
-    from app.core import governance_policy as gp
+    the CEO. The SLA clock does NOT restart — delegation is not a decision.
+
+    With phone codes the database records the delegation first: with the
+    delegator's own code, for this content only, for 24 hours."""
+    from app.core import approver_phones, governance_policy as gp
     ap = _row(approval_uuid)
     if not ap:
         return {"ok": False, "error": "not found"}
@@ -2473,6 +2498,14 @@ def delegate(approval_uuid: str, to_role: str, decided_by: str,
         owner = gp.resolve_accountable_owner(to_role)
     except gp.GovernanceConfigError as exc:
         return {"ok": False, "error": str(exc)}
+    phones = approver_phones.current()["state"]
+    if phones != "absent":
+        said = ("suspended" if phones == "suspended" else
+                _delegate_with_code(approval_uuid, decided_by, to_role, digest, reason.strip(), code))
+        if said != "ok":
+            return {"ok": False, "refused": said, "error": _CODE_REFUSALS[said]}
+        if owner["role"] != to_role:
+            return {"ok": False, "error": f"no eligible executive holds the role {to_role}"}
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -3279,7 +3312,7 @@ router = APIRouter(tags=["governance"])
 
 @router.get("/governance/status")
 def governance_status():
-    from app.core import governance_policy as gp
+    from app.core import approver_phones, governance_policy as gp
     pol = gp.list_policies()
     return {"enabled": ENABLED, "act_min": act_min(), "propose_min": propose_min(),
             "defaults": {"act_min": ACT_MIN, "propose_min": PROPOSE_MIN},
@@ -3293,6 +3326,7 @@ def governance_status():
             "undeclared_write_capabilities": pol.get("undeclared_write_capabilities"),
             "sla_hours": gp.DEFAULT_SLA_HOURS, "escalation_role": gp.ESCALATION_ROLE,
             "authorities": gp.AUTHORITY_ROLES,
+            "phone_codes": approver_phones.current(),
             "metrics": metrics()}
 
 
@@ -3328,12 +3362,15 @@ class _Delegate(BaseModel):
     to_role: str
     decided_by: Optional[str] = None     # ignored — the signed-in executive delegates
     reason: str
+    code: Optional[str] = None
+    content_digest: Optional[str] = None
 
 
 @router.post("/governance/delegate/{approval_uuid}")
 def governance_delegate(request: Request, approval_uuid: str, body: _Delegate):
     ex = _bound_authority(request)
-    return delegate(approval_uuid, body.to_role, ex["email"], body.reason)
+    return delegate(approval_uuid, body.to_role, ex["email"], body.reason,
+                    code=body.code, digest=body.content_digest)
 
 
 # ── Policy-as-data endpoints (audit #4) ──────────────────────────────────────
@@ -3753,25 +3790,28 @@ async def governance_decide_confirm(g: str = "", a: str = "", e: str = "",
             body=f"{_esc(str(v.get('reason') or 'This decision link is invalid.'))}"
                  f"<br><br>Open the governance queue in the CRM and decide "
                  f"there, signed in as yourself."), status_code=403)
-    ap = _row(g)
+    from app.core import approver_phones
+    phones = approver_phones.current()["state"]
+    ap = _row(g, shown=phones in approver_phones.ASKS)
     if ap["status"] != "pending":
         return HTMLResponse(_DECIDE_PAGE.format(
             title="Already decided",
             body=f"This approval was already <b>{_esc(ap['status'])}</b>. "
                  f"Nothing further happened."))
+    if phones == "suspended" and a == "approve":
+        return HTMLResponse(_DECIDE_PAGE.format(
+            title="Approving is suspended", body=_esc(_CODE_REFUSALS["suspended"])), status_code=409)
     ex = v["executive"]
-    summ_html, _ = _action_summary(ap["action_type"], ap.get("params"))
+    summ_html, _ = _action_summary(ap["action_type"], ap.get("params"), ap.get("proposition"))
     verb = "Approve" if a == "approve" else "Reject"
     colour = "#1e7c45" if a == "approve" else "#a33a3a"
     amount = float(ap.get("amount") or 0)
     amt = f" &middot; ${amount:,.0f}" if amount else ""
-    # Read with the row shown below. A change between the two reads is refused by the
-    # database, because the digest then no longer describes the request.
-    digest = content_digest(g) if a == "approve" else None
-    if digest and _row(g) != ap:
-        return HTMLResponse(_DECIDE_PAGE.format(
-            title="Please open the link again",
-            body="This request changed while the page was loading."), status_code=409)
+    digest = ap.get("content_digest") if a == "approve" else None
+    if digest:
+        summ_html += (f'<b>Everything this code approves</b><pre style="white-space:pre-wrap;'
+                      f'overflow-wrap:anywhere;background:#f6f8fb;border:1px solid #e1e6ef;'
+                      f'padding:10px;font-size:12px;">{_esc(_full_content(ap))}</pre>')
     code_field = (
         f'<input type="hidden" name="d" value="{_esc(digest)}">'
         f'<label style="display:block;margin-bottom:12px;">Code from your '

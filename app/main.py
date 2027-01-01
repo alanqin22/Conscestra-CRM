@@ -530,6 +530,11 @@ def _run_governance_sla_sweep() -> None:
     except Exception as exc:
         logger.error(f"[Governance] identity exception reminder failed: {exc}", exc_info=True)
     try:
+        from app.core import approver_phones
+        approver_phones.sweep()
+    except Exception as exc:
+        logger.error(f"[Governance] approver phone notices failed: {exc}", exc_info=True)
+    try:
         from app.core import critic
         res = critic.review_pending()
         if res.get("reviewed"):

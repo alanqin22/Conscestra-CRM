@@ -109,11 +109,16 @@ def failures(cur) -> list:
 
 
 # sql/approval_phone_code.sql. Checked once any part of it is present, so a part
-# that disappears later is reported.
-PHONE_TABLES = ["approval_authenticators", "approval_proofs"]
-PHONE_GUARDS = [("action_approvals", "trg_zzz_approval_needs_proof"), ("approval_releases", "trg_release_names_executive"),
-                ("approval_authenticators", "trg_written_as_table_owner"), ("approval_proofs", "trg_written_as_table_owner")]
-PHONE_PRIVATE = ["fn_totp", "fn_approver_code_check", "fn_approval_obstacle", "fn_enrol_approver", "fn_confirm_approver", "fn_remove_approver"]
+# that disappears later is reported. Written out here as well as in the database
+# (fn_phone_code_problems), so that a change to that function is noticed.
+PHONE_TABLES = ["approval_authenticators", "approval_proofs", "approver_phone_consents", "approver_phone_events",
+                "approval_delegations", "approval_phone_acceptance"]
+PHONE_GUARDS = ([("action_approvals", "trg_zzz_approval_needs_proof"), ("approval_releases", "trg_release_names_executive")]
+                + [(t, "trg_written_as_table_owner") for t in PHONE_TABLES])
+PHONE_PRIVATE = ["fn_totp", "fn_approver_code_check", "fn_phone_works", "fn_phone_owner", "fn_holds_authority", "fn_requested_by",
+                 "fn_approval_obstacle", "fn_release_with_code", "fn_phone_admin", "fn_consent_to_phone", "fn_enrol_approver",
+                 "fn_confirm_approver", "fn_authorise_pair", "fn_remove_approver", "fn_review_phone_event", "fn_phone_code_problems",
+                 "fn_phone_code_fingerprint", "fn_accept_phone_codes"]
 
 
 def phone_code_failures(cur) -> list:
@@ -137,6 +142,11 @@ def phone_code_failures(cur) -> list:
     cur.execute("""SELECT f, (SELECT bool_or(has_function_privilege(%s, p.oid, 'EXECUTE')) FROM pg_proc p
                                WHERE p.proname = f AND p.pronamespace = 'public'::regnamespace) FROM unnest(%s::text[]) f""", (APP_ROLE, PHONE_PRIVATE))
     out += ["function %s is absent" % f if can is None else "%s can execute %s" % (APP_ROLE, f) for f, can in cur.fetchall() if can is not False]
+    if not out:
+        cur.execute("SELECT public.fn_phone_code_status()")
+        said = cur.fetchone()[0]
+        if said["state"] == "suspended":
+            out += ["approvals are suspended: %s" % p for p in said["problems"]]
     return out
 
 

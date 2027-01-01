@@ -15,7 +15,7 @@
 #
 # Update this whenever governance changes, in the same commit that depends on
 # the change -- exactly as the gitlink had to be updated.
-6c00c9f00a27e62e501dfee605282a59090df28f
+05bdc5bca68fc46dcfe6d4c4fd61860039ef38b2
 
 # e802469 -- the governance chain PROMOTED into REQUIRED_MIGRATIONS, and the
 # baseline regenerated to carry the resulting ledger. The pin matters more
@@ -1102,5 +1102,11 @@
 # b07fdb0 -- tests only: suites declare the execution mode of their own test action
 # types, and tests/jobcontainment.py, which mutation_capability.py imports, is
 # committed. A direct child of bf09bf1.
+#
+# NO SQL RUNS because of this pin advance.
+
+# 05bdc5b -- approval_phone_code.sql asks for two executives for every phone, judges
+# the proof again when the approval starts, and has a state that suspends
+# approvals when a part is missing. The file is still pending.
 #
 # NO SQL RUNS because of this pin advance.

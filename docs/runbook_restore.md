@@ -260,15 +260,30 @@ SELECT count(*) FROM auth_secrets WHERE secret_key = 'otp_pepper';          -- 1
 BEGIN; SELECT fn_otp_issue(...); ROLLBACK;   -- must return status 'ok'
 ```
 
-### 4b-0. Approvers enrol their phones again
+### 4b-0. Approvers set up their phones again
 
 Only when `approval_phone_code.sql` was in force. The secrets of the authenticator
-apps are in `auth_secrets`, so no backup contains them. Until this is done every
-approval is refused with "your authenticator app is not set up". Rejecting works.
+apps are in `auth_secrets`, so no backup contains them. After a restore no phone
+works, the state is `suspended` and every approval by a person is refused.
+Rejecting works.
 
-For each approver, with that person present, as the database owner: run
-`fn_enrol_approver`, add the new key to the person's app, and finish with
-`fn_confirm_approver` and the code the app shows.
+1. Finish 4b-1 and 4b-1a first. Then, as the database owner, clear what the
+   backup brought back about the old phones, one call for each executive in
+   `approval_authenticators`:
+   `SELECT public.fn_remove_approver('<executive_id>', '<who>', 'restore of <date>');`
+2. The CEO and a second executive come together, each with their own phone. One
+   person cannot do this alone: the database refuses it. Use the setup window; it
+   sets up both phones and asks each of them for a fresh code. Write down how the
+   second person was identified.
+3. Set up the remaining executives. Each needs the code of an executive whose
+   phone works already.
+4. The stopped phones of step 1 wait for a review. An executive other than the
+   person concerned reviews them in the same window.
+5. Repeat the acceptance (`-Mode accept`). Approvals open again when
+   `SELECT public.fn_phone_code_status();` says `active`.
+
+A release or a delegation given before the restore does not count any more: it
+belongs to a phone that no longer exists. Give it again.
 
 ### 4b-1. Recreate the backup login (once F02-A is applied to production)
 

@@ -2326,9 +2326,11 @@ _PENDING_APPROVAL_PHONE_CODE = (
     "released an action cannot approve it. Runs after "
     "b3b_approval_integrity_boundary.sql, which is itself pending, and "
     "auth_otp_trust_boundary.sql. Also lets the CEO delegate the approval of "
-    "an erasure (data.erase_record only). From that moment no "
-    "approval by a person succeeds until that person is enrolled: enrol first "
-    "with fn_enrol_approver, in the same session. Move it to "
+    "an erasure (data.erase_record only, one request at a time). From that "
+    "moment no approval by a person succeeds until the CEO and a second "
+    "executive have set up their phones together (fn_authorise_pair). "
+    "Installing it does not end the identity exception for G2/G3: that needs "
+    "fn_accept_phone_codes, and fn_phone_code_status must say active. Move it to "
     "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
     "application, and not before.")
 
