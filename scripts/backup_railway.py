@@ -77,10 +77,14 @@ BACKUP_MIRROR_DIR, if set, receives the dump, both permission files and the fina
 receipt: all four, read back and compared, or none. A set that is not complete goes
 to a folder "incomplete" there. second_copy.json says how the last attempt went. A
 newest complete copy older than BACKUP_MIRROR_MAX_AGE_HOURS (24) raises an alarm.
+BACKUP_MIRROR_VOLUME is the identity of the one designated drive, as mountvol shows
+it. Nothing is written to another drive, or to one that is not encrypted with
+BitLocker and unlocked.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -392,32 +396,48 @@ def _stderr_excerpt(text: str, head: int = 1200, tail: int = 400) -> str:
 KEEP_INCOMPLETE = 3
 
 
-def _complete(dump: Path) -> bool:
-    """Is this a whole, proven backup: four files, a receipt that says the data and the
-    permissions were restored and matched, and files that agree with that receipt?
+def _claims(r: dict, name: str) -> bool:
+    """Does this receipt say that the data and the permissions were restored and matched?"""
+    p = r["permissions"]
+    return bool(r["dump"] == name and r["mismatched"] == [] and r["tables_compared"] > 0
+                and r["archive_unchanged"] is True and p["rebuilt"] is True and p["problem"] is None)
 
-    The dump itself is compared by size. Its digest was checked when it was written
-    and when it was copied, and is checked again before any recovery; reading every
-    old dump each night would not add to that."""
+
+def _complete(dump: Path) -> bool:
+    """Is this a whole, proven backup: four files, a receipt that says everything was
+    verified, and files whose contents are still those the receipt names?
+
+    The contents are read every time. A damaged file can keep its size, and a backup
+    that cannot be restored must never push out one that can."""
     receipt, as_json, as_sql = _companions(dump)
     try:
         r = json.loads(receipt.read_text(encoding="utf-8"))
         p = r["permissions"]
-        return bool(r["dump"] == dump.name and r["mismatched"] == [] and r["archive_unchanged"] is True
-                    and p["rebuilt"] is True and p["problem"] is None and dump.stat().st_size == r["archive_bytes"] > 0
-                    and _sha256(as_json) == p["json_sha256"] and _sha256(as_sql) == p["sql_sha256"])
+        return bool(_claims(r, dump.name) and dump.stat().st_size == r["archive_bytes"] > 0
+                    and _sha256(as_json) == p["json_sha256"] and _sha256(as_sql) == p["sql_sha256"]
+                    and _sha256(dump) == r["archive_sha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _damaged(dump: Path) -> bool:
+    """For a set that is not complete: did its receipt say that it was?"""
+    try:
+        return _claims(json.loads(_companions(dump)[0].read_text(encoding="utf-8")), dump.name)
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
 def _prunable(directory: Path) -> tuple:
-    """Split the dumps in a directory into (beyond retention, empty leftovers).
+    """Split the dumps in a directory into (beyond retention, empty leftovers,
+    complete sets that stay, sets that were complete and are damaged now).
 
     Only complete sets count toward KEEP, so nothing else can displace one: on
     2026-12-31 a review showed three-file sets pushing out the last complete one.
 
       complete      the newest KEEP stay
-      incomplete    the newest KEEP_INCOMPLETE stay, for diagnosis or an emergency
+      incomplete    the newest KEEP_INCOMPLETE stay, for diagnosis or an emergency;
+                    a damaged set is one of these
       older script  a dump with no receipt and no permission files. The script before
                     this one checked its data but wrote no proof. It stays until KEEP
                     complete sets newer than it exist
@@ -442,11 +462,12 @@ def _prunable(directory: Path) -> tuple:
     beyond += partial[:-KEEP_INCOMPLETE]
     if KEEP and len(whole) >= KEEP:
         beyond += [f for f in older if f.name < whole[-KEEP].name]
-    return beyond, empty
+    return beyond, empty, whole[-KEEP:] if KEEP else whole, [f for f in partial if _damaged(f)]
 
 
-def _prune(directory: Path) -> int:
-    old, empty = _prunable(directory)
+def _prune(directory: Path) -> list:
+    """Apply retention, and return the complete sets that stay."""
+    old, empty, whole, damaged = _prunable(directory)
     for f in old + empty:
         f.unlink()
         for c in _companions(f):
@@ -455,7 +476,12 @@ def _prune(directory: Path) -> int:
         print(f"  pruned {len(old)} dump(s) in {directory.name}; the {KEEP} newest complete sets stay")
     if empty:
         print(f"  removed {len(empty)} zero-byte file(s) left by a failed run")
-    return len(old)
+    if damaged:
+        text = (f"DAMAGED: {', '.join(f.name for f in damaged)} in {directory} no longer matches the receipt "
+                "and does not count as a backup")
+        print(f"  {text}")
+        _ping("log", text)
+    return whole
 
 
 def _assert_excluded_are_empty(conn) -> None:
@@ -1220,40 +1246,76 @@ def _copy_checked(files: list, dest: Path) -> dict:
     return {f.name: d for f, d in made.items()}
 
 
+def _volume(path: Path) -> tuple:
+    """(identity, BitLocker state) of the volume that holds a path, (None, None) when it
+    is not connected. State 1 means encrypted and unlocked; anything else does not."""
+    if os.name != "nt":
+        return None, None
+    k = ctypes.WinDLL("kernel32")
+    root, name = ctypes.create_unicode_buffer(1024), ctypes.create_unicode_buffer(64)
+    if (not k.GetVolumePathNameW(ctypes.c_wchar_p(os.path.realpath(path)), root, 1024)
+            or not k.GetVolumeNameForVolumeMountPointW(root, name, 64)):
+        return None, None
+    # The Shell property needs no administrator, unlike Get-BitLockerVolume.
+    shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    r = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command",
+                        "(New-Object -ComObject Shell.Application).NameSpace($env:CRM_VOLUME_ROOT).Self."
+                        "ExtendedProperty('System.Volume.BitLockerProtection')"],
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                       env={**{k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV}, "CRM_VOLUME_ROOT": root.value})
+    state = r.stdout.strip()
+    return name.value, int(state) if r.returncode == 0 and state.isdigit() else None
+
+
+def _same_volume(found, want: str) -> bool:
+    return bool(found and want) and found.strip("\\?").casefold() == want.strip("\\?").casefold()
+
+
 def _mirror(dump_path: Path) -> None:
     """Copy the verified backup to a second physical device: dump, permissions and
     the final receipt, so that the copy can prove itself when this computer is gone.
 
-    Only VERIFIED dumps are mirrored — copying one that failed verification
-    would propagate a bad backup and, worse, make the off-site copy look
-    healthier than the primary.
+    It goes to the designated volume only, whatever letter that has, and only while
+    the volume is encrypted and unlocked.
 
     The result is reported on its own, never as a failure of the local backup: an
     external disk that happens to be unplugged is a normal Tuesday, and turning that
     into a backup failure would train someone to ignore backup failures. It goes to
-    the log, to second_copy.json beside the backups, and to the monitor as a note. The staleness is what matters: when the newest
-    complete copy is older than BACKUP_MIRROR_MAX_AGE_HOURS, the monitor is told so as
-    a failure, with the action to take. BACKUP_MIRROR_PING_URL, if set, is a monitor
-    for the second copy alone."""
-    target = os.getenv("BACKUP_MIRROR_DIR", "").strip()
+    the log, to second_copy.json beside the backups, and to the monitor as a note.
+
+    Four things are an alarm, with the action to take: no designated volume, a
+    designated volume that is not encrypted, one that is connected and holds no complete
+    set, and a newest complete copy older than BACKUP_MIRROR_MAX_AGE_HOURS. What the
+    drive held is remembered only while it is away; when it is here, what it holds
+    now counts. BACKUP_MIRROR_PING_URL, if set, is a monitor for the second copy alone."""
+    target, want = os.getenv("BACKUP_MIRROR_DIR", "").strip(), os.getenv("BACKUP_MIRROR_VOLUME", "").strip()
     if not target:
         return
-    dest, status = Path(target), {"dump": dump_path.name, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": {}}
-    try:            # what the drive held when it was last connected
+    dest, now = Path(target), datetime.now(timezone.utc).isoformat(timespec="seconds")
+    status = {"dump": dump_path.name, "at": now, "volume": want, "files": {}}
+    try:            # what this same drive held when it was last connected
         before = json.loads((BACKUP_DIR / "second_copy.json").read_text(encoding="utf-8"))
-        seen = {k: before[k] for k in ("newest", "count") if before.get(k)}
+        seen = {k: before[k] for k in ("newest", "count") if before.get(k)} if _same_volume(before.get("volume"), want) else {}
     except (OSError, ValueError, TypeError, AttributeError):
         seen = {}
     receipt, as_json, as_sql = _companions(dump_path)
     files = [f for f in (dump_path, as_json, as_sql, receipt) if f.exists()]
     missing = [f.name for f in (dump_path, as_json, as_sql, receipt) if not f.exists()]
+    here, whole, act = False, None, ""
     try:
-        if not dest.parent.exists():
-            status["state"] = "SKIPPED"
-            print(f"\nMIRROR SKIPPED — {dest.parent} not available "
-                  f"(external drive not connected?). The off-site copy is NOT "
-                  f"up to date.")
+        if not want:
+            act = "Name the designated drive in BACKUP_MIRROR_VOLUME. Nothing was copied. "
+            raise OSError("BACKUP_MIRROR_VOLUME is not set")
+        found, lock = _volume(dest)
+        if not _same_volume(found, want):
+            status["state"] = "OTHER_DRIVE" if found else "SKIPPED"
+            print(f"\nMIRROR SKIPPED — the designated drive is not connected at {dest.anchor or dest}"
+                  + (", another drive is" if found else "") + ". The off-site copy is NOT up to date.")
+        elif lock != 1:
+            act = "The designated drive is not encrypted with BitLocker, or is locked. Nothing was copied. "
+            raise OSError(f"the designated drive is not encrypted and unlocked (state {lock})")
         else:
+            here = True
             # A set that cannot recover the system by itself goes to a folder of its own.
             # It may still save the data in an emergency, and it can displace nothing.
             whole_set = not missing and _complete(dump_path)
@@ -1264,7 +1326,7 @@ def _mirror(dump_path: Path) -> None:
                 raise OSError("the copy is not a complete set")
             status["state"] = "COMPLETE" if whole_set else "INCOMPLETE"
             # Mirror the retention policy too, or the second copy grows forever.
-            _prune(dest)
+            whole = _prune(dest)
             _prune(dest / "incomplete")
             print(f"\nmirrored to {folder}: {len(files)} files, every copy read back and identical"
                   + (f"\nMIRROR INCOMPLETE — this set cannot recover the system by itself{'; not there: ' + ', '.join(missing) if missing else ''}" if not whole_set else ""))
@@ -1273,31 +1335,44 @@ def _mirror(dump_path: Path) -> None:
         status["reason"] = f"{type(exc).__name__}: {exc}"[:300]
         print(f"\nMIRROR FAILED — the off-site copy is NOT up to date: "
               f"{type(exc).__name__}: {exc}")
+    age = None
     try:
-        whole = sorted(d.name for d in dest.glob("railway-*.dump") if _complete(d)) if dest.exists() else []
-        if whole:
-            seen["newest"], seen["count"] = whole[-1], len(whole)
+        if here:
+            if whole is None:
+                whole = [d for d in sorted(dest.glob("railway-*.dump"), key=lambda f: f.name) if _complete(d)]
+            # A drive that was pulled out during the copy looks empty. Believe the list only
+            # if the drive is still here.
+            here = _same_volume(_volume(dest)[0], want)
+        if here:
+            seen = {"newest": whole[-1].name, "count": len(whole)} if whole else {}
+            if not whole:
+                act = "The designated drive is connected but holds no complete backup. Check it, then run a backup. "
         newest = _stamp_time(seen.get("newest"))
-        status.update(newest=seen.get("newest"), count=seen.get("count", 0))
-        age = status["newest_complete_copy_hours"] = round((time.time() - newest) / 3600, 1) if newest else None
-        status["alarm"] = age is None or age > MIRROR_MAX_AGE_HOURS
-        status["missing"] = missing
-        print(f"  complete copies: {status['count']}" + ("" if dest.exists() else " when last seen") + (f", newest {status['newest_complete_copy_hours']}h old" if newest else ""))
+        age = (time.time() - newest) / 3600 if newest else None
+        status.update(connected=here, newest=seen.get("newest"), count=seen.get("count", 0),
+                      newest_complete_copy_hours=None if age is None else round(age, 2), missing=missing)
+    except Exception as exc:                                    # noqa: BLE001
+        act = act or "The second copy could not be examined. "
+        status["inventory"] = f"{type(exc).__name__}: {exc}"[:300]
+        print(f"  the second copy could not be examined: {type(exc).__name__}")
+    # A copy that is too old is an alarm somebody must act on; one missed night is not.
+    status["alarm"] = alarm = bool(act) or age is None or age > MIRROR_MAX_AGE_HOURS
+    hours = "none" if age is None else f"{age:.2f} hours old"
+    print(f"  complete copies: {status.get('count', 0)}{'' if here else ' when last seen'}, newest: {hours}")
+    try:
         tmp = BACKUP_DIR / "second_copy.json.tmp"
         tmp.write_text(json.dumps(status, indent=1), encoding="utf-8", newline="\n")
         os.replace(tmp, BACKUP_DIR / "second_copy.json")
-    except Exception as exc:                                    # noqa: BLE001
+    except OSError as exc:
         print(f"  the state of the second copy could not be recorded: {type(exc).__name__}")
-    # A copy that is too old is an alarm somebody must act on; one missed night is not.
-    # With a monitor of its own the alarm also comes when this computer is off.
-    age, own = status.get("newest_complete_copy_hours"), os.getenv("BACKUP_MIRROR_PING_URL", "").strip()
-    stale = status.get("alarm", True)
-    text = (f"second copy of {dump_path.name}: {status['state']}. Newest complete copy: "
-            + ("none" if age is None else f"{age} hours old") + f" (limit {MIRROR_MAX_AGE_HOURS:g}).")
-    if stale:
-        text = "The backup on this computer is good, but there is no recent complete copy elsewhere. Connect the external drive before the next backup. " + text
+    own = os.getenv("BACKUP_MIRROR_PING_URL", "").strip()
+    text = f"second copy of {dump_path.name}: {status['state']}. Newest complete copy: {hours} (limit {MIRROR_MAX_AGE_HOURS:g})."
+    if alarm:
+        text = ("The backup on this computer is good, but the second copy needs attention. "
+                + (act or "Connect the external drive before the next backup. ") + text)
         print(f"\nALARM: {text}")
-    _ping(False if stale else True if own and status["state"] == "COMPLETE" else "log", text, own)
+    # With a monitor of its own the alarm also comes when this computer is off.
+    _ping(False if alarm else True if own and status["state"] == "COMPLETE" else "log", text, own)
 
 
 if __name__ == "__main__":                                   # pragma: no cover

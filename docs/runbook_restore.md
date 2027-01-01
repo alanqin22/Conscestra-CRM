@@ -185,10 +185,17 @@ New logins have no password. Set one for each at a hidden prompt, then start the
 **Which sets are kept.** Complete and incomplete sets are counted separately, on this computer and on the second drive.
 The newest `BACKUP_KEEP` complete sets stay. At most three incomplete ones stay beside them, for diagnosis; on the second
 drive they are in `incomplete\`. A failed night therefore never removes a complete set. A set is complete only when all four files
-match the receipt and the restore check found no difference.
+match the receipt and the restore check found no difference. Their contents are read each time: a file that was damaged without
+changing its size does not count, and the log and the monitor name it.
 
-**The second drive.** `BACKUP_MIRROR_DIR` names the folder. When its newest complete copy is older than
-`BACKUP_MIRROR_MAX_AGE_HOURS` (24 unless set), or there is none, the monitor reports a failure that says to connect the drive.
+**The second drive.** `BACKUP_MIRROR_DIR` names the folder and `BACKUP_MIRROR_VOLUME` the one designated drive, by the identity that
+`mountvol` shows (`\\?\Volume{...}\`), because Windows can give its letter to another drive. Nothing is written unless that drive is
+connected, encrypted with BitLocker and unlocked. The monitor reports a failure that says what to do when
+
+- no drive is designated, or the designated one is not encrypted or is locked;
+- it is connected and holds no complete backup;
+- its newest complete copy is older than `BACKUP_MIRROR_MAX_AGE_HOURS` (24 unless set), also while it is away.
+
 `BACKUP_MIRROR_PING_URL`, if set, sends that to a monitor of its own.
 
 Sections 4b-1a and 4b-2 are the manual route for a dump without its permission files.
