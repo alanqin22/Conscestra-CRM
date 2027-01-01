@@ -260,7 +260,7 @@ SELECT count(*) FROM auth_secrets WHERE secret_key = 'otp_pepper';          -- 1
 BEGIN; SELECT fn_otp_issue(...); ROLLBACK;   -- must return status 'ok'
 ```
 
-### 4c. Approvers enrol their phones again
+### 4b-0. Approvers enrol their phones again
 
 Only when `approval_phone_code.sql` was in force. The secrets of the authenticator
 apps are in `auth_secrets`, so no backup contains them. Until this is done every
