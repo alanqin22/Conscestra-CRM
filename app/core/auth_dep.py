@@ -492,7 +492,10 @@ async def require_data_access(request: Request) -> Optional[Dict[str, Any]]:
     # limit applies to it as well, together with the route allowlist and the
     # AI caps. The marker is inherited by in-process agent calls, which carry
     # no bearer token of their own.
-    from app.core import guest_demo
+    from app.core import guest_demo, public_visitor
+    # Somebody known, unless this is a registrant, who counts as a visitor below.
+    if sess and role != REGISTRANT_ROLE:
+        public_visitor.mark_identified()
     if guest_demo.is_guest_session(sess):
         guest_demo.mark_guest()
     if guest_demo.is_guest_request():
@@ -508,6 +511,7 @@ async def require_data_access(request: Request) -> Optional[Dict[str, Any]]:
     if role == REGISTRANT_ROLE:
         if API_PUBLIC_READ and not is_write:
             _enforce_public_read_limit(request)
+            public_visitor.admit(request, mode)
             return None
         raise HTTPException(
             status_code=403,
@@ -525,6 +529,7 @@ async def require_data_access(request: Request) -> Optional[Dict[str, Any]]:
         # the caller is identified, which is what the limit is a substitute for.
         if not sess:
             _enforce_public_read_limit(request)
+            public_visitor.admit(request, mode)
         return None
 
     # From here a session is required (a structured write, or full-lockdown read).

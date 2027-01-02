@@ -207,6 +207,13 @@ def web_answer(query: str, url: Optional[str] = None, max_results: int = 5) -> s
     if not query and not url:
         return "I need a search query or a URL to look something up on the web."
 
+    # The search itself is an outside request, made before any model call.
+    from app.core import public_visitor
+    try:
+        public_visitor.charge("web_search")
+    except public_visitor.VisitorAILimitReached as refused:
+        return str(refused)
+
     results: List[Dict[str, str]] = []
     material: List[str] = []
 

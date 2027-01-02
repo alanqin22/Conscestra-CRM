@@ -402,6 +402,34 @@ def _check_public_read_corpus() -> Dict[str, Any]:
                        "demonstration data or unclassified-with-no-signal."}
 
 
+def _check_visitor_limits() -> Dict[str, Any]:
+    """Public reading needs the daily count of the visitors' AI questions.
+
+    Without it every visitor question is refused, so this is not about cost: a
+    deployment that turned public reading on without installing the limit has
+    skipped a step and is told at the start, not by its first visitors."""
+    from app.core import public_visitor
+    if not public_visitor.public_reading():
+        return {"control": "visitor_limits", "ok": True, "severity": "ok",
+                "message": "public reading is off"}
+    try:
+        installed = public_visitor.installed()
+    except Exception as exc:
+        # The database is not up yet. That must not stop the application that
+        # waits for it, and until it answers no visitor gets an AI answer.
+        return {"control": "visitor_limits", "ok": False, "severity": "advisory",
+                "message": f"could not check the visitors' daily count: {str(exc)[:160]}"}
+    if not installed:
+        return {"control": "visitor_limits", "ok": False, "severity": "blocking",
+                "message": "public reading is on and the daily count of visitors' AI questions "
+                           "cannot be read. Apply sql/visitor_ai_usage.sql, or set "
+                           "API_SECURITY_MODE=locked."}
+    return {"control": "visitor_limits", "ok": True, "severity": "ok",
+            "message": (f"visitors: {public_visitor.AI_PER_ADDRESS} AI questions per address and hour, "
+                        f"{public_visitor.AI_PER_DAY} per day together, "
+                        f"{public_visitor.LLM_CALLS_PER_REQUEST} model calls per question")}
+
+
 def _check_guest_demo() -> Dict[str, Any]:
     """The public guest session is permitted only on an attested demo dataset.
 
@@ -992,7 +1020,8 @@ def _check_db_privileges() -> Dict[str, Any]:
 
 
 CHECKS = (_check_calendar_feed, _check_api_auth,
-          _check_public_read_corpus, _check_guest_demo, _check_blocked_passwords,
+          _check_public_read_corpus, _check_visitor_limits, _check_guest_demo,
+          _check_blocked_passwords,
           _check_admin_token, _check_transport_dev_flags,
           _check_transport_containment, _check_retired_staff_numbers,
           _check_training_ack, _check_secret_strength,

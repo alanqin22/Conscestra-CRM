@@ -1503,14 +1503,16 @@ async def _invoke(endpoint: str, message: str,
     nothing was wrong".
     """
     from app.main import app as _app  # lazy import avoids a circular import
+    from app.core import public_visitor
     transport = httpx.ASGITransport(app=_app)
     async with httpx.AsyncClient(transport=transport,
                                  base_url="http://a2a.internal",
                                  timeout=300) as client:
-        resp = await client.post(endpoint, json={
-            "sessionId": session_id,
-            "chatInput": {"message": message},
-        })
+        with public_visitor.internal_call():
+            resp = await client.post(endpoint, json={
+                "sessionId": session_id,
+                "chatInput": {"message": message},
+            })
         try:
             data = resp.json()
         except Exception:

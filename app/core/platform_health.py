@@ -677,7 +677,7 @@ def health() -> Dict[str, Any]:
     sections = [
         {"key": "platform", "label": "Platform health",
          "question": "Is the machinery running?",
-         "metrics": platform_metrics()},
+         "metrics": platform_metrics() + visitor_metrics()},
         {"key": "obligations", "label": "Customer obligations",
          "question": "Are we keeping the promises we made?",
          "metrics": obligation_metrics()},
@@ -808,8 +808,39 @@ def detect_notification_delivery_change(pack: Dict[str, Any]) -> Optional[Dict[s
         "1,306-message quota leak happened.")
 
 
+def visitor_metrics() -> List[Dict[str, Any]]:
+    """The visitors' AI questions today. Empty while public reading is off."""
+    from app.core import public_visitor
+    s = public_visitor.state()
+    if s["level"] == "off":
+        return []
+    if s["level"] == "unavailable":
+        return [_metric("visitor_ai", "Visitors' AI questions today", None, CRIT,
+                        "the daily count cannot be read, so no visitor gets an AI answer")]
+    return [_metric("visitor_ai", "Visitors' AI questions today", s["used"],
+                    {"ok": OK, "near": WARN, "full": CRIT}[s["level"]],
+                    f"limit {s['quota']} a day · {s['refused']} refused")]
+
+
+def detect_visitor_ai_limit(pack: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Visitors have used 80% or all of the day's AI questions, or the count is
+    unreadable. Separate from platform_degraded, which reports only the worst
+    problem and would hide this one behind another."""
+    bad = [m for m in visitor_metrics() if m["state"] != OK]
+    if not bad:
+        return None
+    m = bad[0]
+    full = m["state"] == CRIT
+    headline = ("Visitors get no AI answers: " if full else "Visitors are close to the daily AI limit: ") + (
+        m["detail"] if m["value"] is None else f"{m['value']} questions today, {m['detail']}")
+    return _signal(
+        "visitor_ai_limit", "high" if full else "warning", headline, m["key"], m["value"],
+        "Look at the log lines marked [visitor] to see whether one address asks most of the questions. "
+        "Raise VISITOR_AI_PER_DAY only if the use is genuine, or set API_SECURITY_MODE=locked.")
+
+
 DETECTORS = [detect_platform_degraded, detect_governance_drift,
-             detect_notification_delivery_change]
+             detect_notification_delivery_change, detect_visitor_ai_limit]
 
 
 # ============================================================================

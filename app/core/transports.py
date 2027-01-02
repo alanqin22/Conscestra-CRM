@@ -157,12 +157,14 @@ async def _answer_via_orchestrator(message: str, session_id: str) -> str:
     module. Reads only under the current posture; no network hop (ASGI)."""
     try:
         from app.main import app as _app
+        from app.core import public_visitor
         transport = httpx.ASGITransport(app=_app)
         async with httpx.AsyncClient(transport=transport,
                                      base_url="http://transports.internal",
                                      timeout=120) as client:
-            r = await client.post("/orchestrator-chat", json={
-                "sessionId": session_id, "chatInput": {"message": message}})
+            with public_visitor.internal_call():
+                r = await client.post("/orchestrator-chat", json={
+                    "sessionId": session_id, "chatInput": {"message": message}})
             d = r.json()
             if isinstance(d, list):
                 d = d[0] if d else {}

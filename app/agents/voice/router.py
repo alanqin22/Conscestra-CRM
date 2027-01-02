@@ -65,7 +65,15 @@ def issue_azure_speech_token() -> dict:
     Returns
     -------
     {"token": "<jwt>", "region": "<azure region>"}
+
+    A visitor who has not signed in gets none. One token allows any amount of
+    speech recognition while it is valid, so counting tokens does not limit the
+    cost, and the key also serves the support line. The pages then use the
+    speech recognition of the browser.
     """
+    from app.core import public_visitor
+    if public_visitor.is_visitor():
+        raise HTTPException(status_code=403, detail="Please sign in to use Azure speech recognition.")
     key, region = _credentials()
     if not key:
         raise HTTPException(

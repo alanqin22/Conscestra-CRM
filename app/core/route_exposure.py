@@ -565,7 +565,8 @@ def classify(app: Any) -> Dict[str, List[str]]:
 _CHAT = ("Agent question endpoint; a POST because the question is in the body. "
          "The caller's role is stamped as anonymous, and the write guard "
          "refuses every stored procedure mode that writes for that role. "
-         "Limited per address with every other anonymous read.")
+         "Limited per address with every other anonymous read, and its model "
+         "calls per address, per day and per request (app/core/public_visitor).")
 
 PUBLIC_READ_OPERATIONS: Dict[str, str] = {
     **{f"POST /{name}": _CHAT for name in (
@@ -574,8 +575,8 @@ PUBLIC_READ_OPERATIONS: Dict[str, str] = {
         "notifications-chat", "opportunity-chat", "orchestrator-chat",
         "order-chat", "orders-chat", "prod-chat")},
     "POST /voice/azure-token": (
-        "Issues a ten-minute speech token so the storefront microphone works "
-        "before sign-in (docs/decision_d01_retire_public_read.md). It reads and "
-        "writes no CRM data. What it exposes is speech usage on the Azure "
-        "account, bounded only by the per-address limit and the provider quota."),
+        "Admitted by the gate and refused by the handler: a visitor gets no "
+        "speech token, because one token allows unlimited speech usage on the "
+        "Azure account while it is valid. The pages fall back to the browser's "
+        "own recognition. It reads and writes no CRM data."),
 }

@@ -134,6 +134,7 @@ CONTROL_TESTS: List[str] = control_test_paths([
     "test_cancellation_independent_proof.py",  # crm_app cannot supply the proof behind a cancellation (S1-R18)
     "test_sealed_invoice_amounts.py",      # an issued invoice keeps every amount it stated
     "test_approval_phone_code.py",         # a person's approval needs a code from their phone, and two people
+    "test_public_visitor_limits.py",       # what a visitor without a login may cost
     "test_protected_order_lines.py",       # a billed order keeps its lines, and removed lines leave a record
     "test_dsar_export_completeness.py",    # a certified export is complete and about one person
     "test_identity_exception.py",          # the Stage 1 identity exception ends by itself, with reminders

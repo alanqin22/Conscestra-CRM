@@ -252,9 +252,9 @@ def _call_ollama_direct(system_prompt: str, messages: list) -> str:
     answer inside <think> blocks.
     """
     import httpx
-    from app.core import guest_demo
-    # This path bypasses MeteredLLM, so it applies the guest AI caps itself.
-    guest_demo.charge_llm_call("ollama_direct")
+    from app.core.llm_meter import _public_gate
+    # This path bypasses MeteredLLM, so it applies the guest and visitor limits itself.
+    _public_gate("ollama_direct")
     settings = get_settings()
 
     payload = {

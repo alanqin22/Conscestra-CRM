@@ -2319,6 +2319,15 @@ _PENDING_PROTECTED_ORDER_LINES = (
     "REQUIRED_MIGRATIONS in the SAME change that records its Railway "
     "application, and not before.")
 
+_PENDING_VISITOR_AI_USAGE = (
+    "PENDING DEPLOYMENT -- authored 2027-01-02 and applied only to throwaway "
+    "databases. One row per day with the number of AI questions visitors asked, "
+    "so that the daily limit holds across restarts and workers. Needs no other "
+    "file and changes no existing object. Must be applied before "
+    "API_SECURITY_MODE=public-read: a deployed start with public reading on is "
+    "refused without it. Move it to REQUIRED_MIGRATIONS in the SAME change that "
+    "records its Railway application, and not before.")
+
 _PENDING_APPROVAL_PHONE_CODE = (
     "PENDING DEPLOYMENT -- authored 2027-01-01 and applied only to throwaway "
     "databases. A person's approval needs a six-digit code from their "
@@ -2539,6 +2548,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "sealed_invoice_amounts.sql": _PENDING_SEALED_INVOICE_AMOUNTS,
     "protected_order_lines.sql": _PENDING_PROTECTED_ORDER_LINES,
     "approval_phone_code.sql": _PENDING_APPROVAL_PHONE_CODE,
+    "visitor_ai_usage.sql": _PENDING_VISITOR_AI_USAGE,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
     "payment_no_fabrication.sql": _APPLIED_PAYMENT_NO_FABRICATION,
