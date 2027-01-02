@@ -118,7 +118,7 @@ PHONE_GUARDS = ([("action_approvals", "trg_zzz_approval_needs_proof"), ("approva
 PHONE_PRIVATE = ["fn_totp", "fn_approver_code_check", "fn_phone_works", "fn_phone_owner", "fn_holds_authority", "fn_requested_by",
                  "fn_approval_obstacle", "fn_release_with_code", "fn_phone_admin", "fn_consent_to_phone", "fn_enrol_approver",
                  "fn_confirm_approver", "fn_authorise_pair", "fn_remove_approver", "fn_review_phone_event", "fn_phone_code_problems",
-                 "fn_phone_code_fingerprint", "fn_accept_phone_codes"]
+                 "fn_phone_code_fingerprint", "fn_phone_code_checks", "fn_phone_code_configuration", "fn_accept_phone_codes"]
 
 
 def phone_code_failures(cur) -> list:
