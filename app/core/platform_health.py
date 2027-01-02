@@ -835,7 +835,7 @@ def detect_visitor_ai_limit(pack: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         m["detail"] if m["value"] is None else f"{m['value']} questions today, {m['detail']}")
     return _signal(
         "visitor_ai_limit", "high" if full else "warning", headline, m["key"], m["value"],
-        "Look at the log lines marked [visitor] to see whether one address asks most of the questions. "
+        "The number refused shows how much more was asked for. Visitors are not recorded, so the count does not say who asked. "
         "Raise VISITOR_AI_PER_DAY only if the use is genuine, or set API_SECURITY_MODE=locked.")
 
 
