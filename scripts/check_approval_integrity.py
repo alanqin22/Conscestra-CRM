@@ -105,7 +105,7 @@ def failures(cur) -> list:
         hit = _WRITES.search(re.sub(r"--[^\n]*", "", src))
         if hit:
             out.append("SECURITY DEFINER %s, which %s can execute, writes %s" % (sig, APP_ROLE, hit.group(1)))
-    return out + phone_code_failures(cur)
+    return out + phone_code_failures(cur) + administrator_failures(cur)
 
 
 # sql/approval_phone_code.sql. Checked once any part of it is present, so a part
@@ -147,6 +147,26 @@ def phone_code_failures(cur) -> list:
         said = cur.fetchone()[0]
         if said["state"] == "suspended":
             out += ["approvals are suspended: %s" % p for p in said["problems"]]
+    return out
+
+
+# sql/administrator_accounts.sql. As above: once any part is there, all of it must be.
+ADMIN_PARTS = ["administrator_accounts", "administrator_actions"]
+
+
+def administrator_failures(cur) -> list:
+    cur.execute("SELECT EXISTS (SELECT 1 FROM unnest(%s::text[]) t WHERE to_regclass('public.' || t) IS NOT NULL) OR EXISTS (SELECT 1 FROM pg_proc "
+                "WHERE pronamespace = 'public'::regnamespace AND proname LIKE 'fn\\_admin\\_%%')", (ADMIN_PARTS,))
+    if not cur.fetchone()[0]:
+        return []
+    cur.execute("SELECT t FROM unnest(%s::text[]) t WHERE to_regclass('public.' || t) IS NULL", (ADMIN_PARTS,))
+    out = ["table absent: %s" % r[0] for r in cur.fetchall()]
+    cur.execute("SELECT to_regprocedure('public.fn_administrator_problems()') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return out + ["function fn_administrator_problems is absent"]
+    if not out:
+        cur.execute("SELECT unnest(public.fn_administrator_problems())")
+        out += ["administrator accounts: %s" % r[0] for r in cur.fetchall()]
     return out
 
 

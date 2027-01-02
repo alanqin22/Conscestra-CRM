@@ -2328,6 +2328,18 @@ _PENDING_VISITOR_AI_USAGE = (
     "refused without it. Move it to REQUIRED_MIGRATIONS in the SAME change that "
     "records its Railway application, and not before.")
 
+_PENDING_ADMINISTRATOR_ACCOUNTS = (
+    "PENDING DEPLOYMENT -- authored 2027-01-02 and applied only to throwaway "
+    "databases. Gives every administrator a login of their own that can run the "
+    "fn_admin_ functions and nothing else, binds each login to one executive, "
+    "and records every use. Runs after approval_phone_code.sql, which is itself "
+    "pending. It changes the session question in five functions of the two "
+    "earlier files, so a phone code acceptance given before it has to be given "
+    "again, and it has to run again after either of those files. Opens no "
+    "account: that is fn_open_administrator, run by the database owner. Move it "
+    "to REQUIRED_MIGRATIONS in the SAME change that records its Railway "
+    "application, and not before.")
+
 _PENDING_APPROVAL_PHONE_CODE = (
     "PENDING DEPLOYMENT -- authored 2027-01-01 and applied only to throwaway "
     "databases. A person's approval needs a six-digit code from their "
@@ -2548,6 +2560,7 @@ OUT_OF_BAND_SQL: Dict[str, str] = {
     "sealed_invoice_amounts.sql": _PENDING_SEALED_INVOICE_AMOUNTS,
     "protected_order_lines.sql": _PENDING_PROTECTED_ORDER_LINES,
     "approval_phone_code.sql": _PENDING_APPROVAL_PHONE_CODE,
+    "administrator_accounts.sql": _PENDING_ADMINISTRATOR_ACCOUNTS,
     "visitor_ai_usage.sql": _PENDING_VISITOR_AI_USAGE,
     "invoice_issued_followup.sql": _APPLIED_INVOICE_ISSUED_FOLLOWUP,
     "drop_n8n_legacy_schema.sql": _APPLIED_DROP_N8N_LEGACY_SCHEMA,
